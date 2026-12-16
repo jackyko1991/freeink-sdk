@@ -22,7 +22,9 @@ namespace {
 constexpr uint8_t BQ27220_VOLTAGE = 0x08;          // battery voltage, mV (u16 LE)
 constexpr uint8_t BQ27220_CURRENT = 0x0C;          // average current, signed mA (i16 LE)
 constexpr uint8_t BQ27220_STATE_OF_CHARGE = 0x2C;  // SoC, percent (u16 LE)
-constexpr uint8_t BQ25896_REG_STATUS = 0x0B;       // CHRG_STAT in bits [4:3]
+constexpr uint8_t BQ25896_REG_STATUS = 0x0B;       // CHRG_STAT in bits [4:3], PG_STAT in bit 2
+constexpr uint8_t BQ25896_STATUS_PG_BIT = 0x04;    // PG_STAT: input source present and good (VBUS/USB)
+constexpr uint8_t BQ25896_REG_BATFET = 0x09;       // BATFET_DIS in bit 5
 
 // The gauge's I2C controller (Wire or Wire1) per BoardConfig. On single-bus SoCs
 // (ESP32-C3, SOC_I2C_NUM == 1) Wire1 doesn't exist, so always use Wire there.
@@ -215,6 +217,37 @@ bool readGaugeCharging(bool& known) {
   known = false;
   return false;
 }
+
+// External (USB/VBUS) power presence for an I2C-gauge board with a charger
+// IC. Reads the same REG0B status byte as readGaugeCharging() — PG_STAT
+// (bit 2) is set whenever the charger sees a good input source, regardless
+// of charge state. `known` is false when there's no charger IC or the read
+// fails (e.g. X3, which has a gauge but no BQ25896).
+bool readGaugeExternalPower(bool& known) {
+  const auto& g = BoardConfig::ACTIVE.batteryGauge;
+  if (g.chargerAddr == 0) {
+    known = false;
+    return false;
+  }
+  uint8_t status = 0;
+  if (!readReg8(g.chargerAddr, BQ25896_REG_STATUS, status)) {
+    known = false;
+    return false;
+  }
+  known = true;
+  return (status & BQ25896_STATUS_PG_BIT) != 0;
+}
+
+// Sets BATFET_DIS (REG09 bit 5) on the charger IC, disconnecting the battery
+// from the system rail. Read-modify-write to preserve the register's other
+// bits (input current limit, etc.) — same pattern as BoardT5S3's PCA9535
+// helpers. Returns false on any I2C failure.
+bool disableBatFet(uint8_t chargerAddr) {
+  uint8_t reg09 = 0;
+  if (!readReg8(chargerAddr, BQ25896_REG_BATFET, reg09)) return false;
+  reg09 |= (1U << 5);
+  return writeReg8(chargerAddr, BQ25896_REG_BATFET, reg09);
+}
 }  // namespace
 #endif  // FREEINK_BATTERY_I2C_GAUGE
 
@@ -321,6 +354,12 @@ BatteryMonitor::Status BatteryMonitor::readStatus() const {
     const bool charging = readGaugeCharging(chargingKnown);
     status.chargingKnown = chargingKnown;
     status.charging = charging;
+    // External power: only observable via a charger IC (X3 has a gauge but no
+    // BQ25896, so this stays unknown there).
+    bool externalPowerKnown = false;
+    const bool externalPower = readGaugeExternalPower(externalPowerKnown);
+    status.externalPowerKnown = externalPowerKnown;
+    status.externalPower = externalPower;
     return status;
   }
 #endif
@@ -398,6 +437,21 @@ bool BatteryMonitor::isCharging() const {
   }
   // MCP73832-style /STAT: LOW while charging.
   return digitalRead(_chargeStatusPin) == LOW;
+}
+
+bool BatteryMonitor::requestShutdown() const {
+#if FREEINK_BATTERY_I2C_GAUGE
+  const auto& g = BoardConfig::ACTIVE.batteryGauge;
+  if (g.chargerAddr == 0) return false;  // no charger IC on this board (e.g. X3, ADC boards)
+
+  bool externalPowerKnown = false;
+  const bool externalPower = readGaugeExternalPower(externalPowerKnown);
+  if (!externalPowerKnown || externalPower) return false;  // refuse: USB present, or couldn't confirm it isn't
+
+  return disableBatFet(g.chargerAddr);
+#else
+  return false;
+#endif
 }
 
 bool BatteryMonitor::readM5Pm1Status(Status& status) const {

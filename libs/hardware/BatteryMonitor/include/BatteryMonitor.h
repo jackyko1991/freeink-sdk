@@ -73,6 +73,19 @@ public:
     // Percentage (0-100) from a millivolt value
     static uint16_t percentageFromMillivolts(uint16_t millivolts);
 
+    // Disconnects the battery from the system rail via the charger IC's
+    // BATFET (BQ25896 REG09 BATFET_DIS) — the same effect as holding a
+    // hardware power button wired to the charger's QON pin. Boards without a
+    // charger IC (chargerAddr == 0) always fail. Refuses while external power
+    // is present (BATFET can't disconnect the system from a live VBUS/PG
+    // source, and doing so would just immediately re-enable), matching the
+    // charger's own behavior. The battery reconnects on its own once external
+    // power is applied, or via the physical power button — no firmware
+    // involvement needed for that direction.
+    // Returns true if the shutdown request was written; false if refused
+    // (external power present) or unsupported (no charger IC / I2C failure).
+    bool requestShutdown() const;
+
 private:
     bool hasAdcBackend() const;
     bool hasGaugeBackend() const;
