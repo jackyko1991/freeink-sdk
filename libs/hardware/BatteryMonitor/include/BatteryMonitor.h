@@ -91,6 +91,19 @@ public:
     // charger IC, non-gauge board, or I2C failure); `present` is then untouched.
     bool readExternalPower(bool& present) const;
 
+    // One BQ27220 telemetry snapshot for battery-history logging. Fields
+    // that fail to read stay at their defaults; returns false when the
+    // board has no BQ27220 gauge or nothing could be read.
+    struct GaugeSample {
+        uint16_t millivolts = 0;
+        int16_t currentMa = 0;         // instantaneous, negative = discharging
+        int16_t averageCurrentMa = 0;  // gauge-filtered
+        uint16_t remainingMah = 0;
+        uint16_t fullChargeMah = 0;
+        uint8_t percentage = 0;
+    };
+    bool readGaugeSample(GaugeSample& out) const;
+
     // Dumps gauge + charger registers to the log (diagnostics).
     void logDiagnostics() const;
 

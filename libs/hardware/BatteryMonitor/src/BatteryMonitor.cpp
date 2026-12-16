@@ -497,6 +497,25 @@ bool BatteryMonitor::readExternalPower(bool& present) const {
   return false;
 }
 
+bool BatteryMonitor::readGaugeSample(GaugeSample& out) const {
+#if FREEINK_BATTERY_I2C_GAUGE
+  const auto& g = BoardConfig::ACTIVE.batteryGauge;
+  if (g.gaugeAddr == 0 || g.gaugeType == BoardConfig::GaugeType::Cw2017) return false;
+  bool any = false;
+  uint16_t v = 0;
+  if (readReg16(g.gaugeAddr, 0x08, v)) out.millivolts = v, any = true;
+  if (readReg16(g.gaugeAddr, 0x0C, v)) out.currentMa = static_cast<int16_t>(v), any = true;
+  if (readReg16(g.gaugeAddr, 0x14, v)) out.averageCurrentMa = static_cast<int16_t>(v), any = true;
+  if (readReg16(g.gaugeAddr, 0x10, v)) out.remainingMah = v, any = true;
+  if (readReg16(g.gaugeAddr, 0x12, v)) out.fullChargeMah = v, any = true;
+  if (readReg16(g.gaugeAddr, 0x2C, v)) out.percentage = static_cast<uint8_t>(v > 100 ? 100 : v), any = true;
+  return any;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
 void BatteryMonitor::logDiagnostics() const {
 #if FREEINK_BATTERY_I2C_GAUGE
   const auto& g = BoardConfig::ACTIVE.batteryGauge;
