@@ -86,6 +86,21 @@ public:
     // (external power present) or unsupported (no charger IC / I2C failure).
     bool requestShutdown() const;
 
+    // External (USB/VBUS) power presence from the charger IC (BQ25896 PG_STAT).
+    // One I2C register read. Returns false when it can't be observed (no
+    // charger IC, non-gauge board, or I2C failure); `present` is then untouched.
+    bool readExternalPower(bool& present) const;
+
+    // Dumps gauge + charger registers to the log (diagnostics).
+    void logDiagnostics() const;
+
+    // BQ27220 only: set Design Capacity and Full Charge Capacity (CEDV
+    // profile 1) to `mAh` via the data-memory CFG_UPDATE sequence, then
+    // re-init and re-seal the gauge. No-op (returns true) when DesignCapacity
+    // already matches. The factory default is 3000 mAh, which makes SoC read
+    // low on a smaller cell. Logs each step; false on any failure.
+    bool configureGaugeCapacity(uint16_t mAh) const;
+
 private:
     bool hasAdcBackend() const;
     bool hasGaugeBackend() const;

@@ -79,6 +79,50 @@ bool writeReg8(uint8_t addr, uint8_t reg, uint8_t val) {
   return w.endTransmission(true) == 0;
 }
 
+bool writeBytes(uint8_t addr, uint8_t reg, const uint8_t* data, uint8_t len) {
+  if (addr == 0) return false;
+  ensureWire();
+  TwoWire& w = gaugeWire();
+  w.beginTransmission(addr);
+  w.write(reg);
+  for (uint8_t i = 0; i < len; ++i) w.write(data[i]);
+  return w.endTransmission(true) == 0;
+}
+
+// BQ27220 control subcommand: 16-bit LE value written to Control() (0x00).
+bool bq27220Control(uint8_t addr, uint16_t sub) {
+  const uint8_t b[2] = {static_cast<uint8_t>(sub & 0xFF), static_cast<uint8_t>(sub >> 8)};
+  return writeBytes(addr, 0x00, b, 2);
+}
+
+// OperationStatus (0x3A): SEC in bits [2:1] (3 sealed, 2 unsealed, 1 full
+// access), CFGUPDATE in bit 10.
+bool bq27220OpStatus(uint8_t addr, uint16_t& op) { return readReg16(addr, 0x3A, op); }
+
+bool bq27220WaitCfgUpdate(uint8_t addr, bool wanted) {
+  for (int i = 0; i < 2000; ++i) {
+    uint16_t op = 0;
+    if (bq27220OpStatus(addr, op) && (((op >> 10) & 1) != 0) == wanted) return true;
+    delay(1);
+  }
+  return false;
+}
+
+// Writes one big-endian u16 data-memory value while in CFG_UPDATE mode:
+// address + data to MACDataControl (0x3E), then checksum + length to 0x60.
+bool bq27220WriteDm16(uint8_t addr, uint16_t dmAddr, uint16_t value) {
+  const uint8_t buf[4] = {static_cast<uint8_t>(dmAddr & 0xFF), static_cast<uint8_t>(dmAddr >> 8),
+                          static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value & 0xFF)};
+  if (!writeBytes(addr, 0x3E, buf, sizeof(buf))) return false;
+  delayMicroseconds(250);
+  uint8_t sum = 0;
+  for (uint8_t b : buf) sum = static_cast<uint8_t>(sum + b);
+  const uint8_t tail[2] = {static_cast<uint8_t>(0xFF - sum), static_cast<uint8_t>(sizeof(buf) + 2)};
+  if (!writeBytes(addr, 0x60, tail, sizeof(tail))) return false;
+  delay(10);
+  return true;
+}
+
 // --- CW2017 (CellWise) fuel gauge -------------------------------------------
 // Register map + init recovered from the Xteink X4 Pro OEM firmware (the
 // XTEink::Cw2017PowerHal class in app1) via Ghidra. Unlike the BQ27220, the CW2017
@@ -437,6 +481,139 @@ bool BatteryMonitor::isCharging() const {
   }
   // MCP73832-style /STAT: LOW while charging.
   return digitalRead(_chargeStatusPin) == LOW;
+}
+
+bool BatteryMonitor::readExternalPower(bool& present) const {
+#if FREEINK_BATTERY_I2C_GAUGE
+  if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
+    bool known = false;
+    const bool ext = readGaugeExternalPower(known);
+    if (!known) return false;
+    present = ext;
+    return true;
+  }
+#endif
+  (void)present;
+  return false;
+}
+
+void BatteryMonitor::logDiagnostics() const {
+#if FREEINK_BATTERY_I2C_GAUGE
+  const auto& g = BoardConfig::ACTIVE.batteryGauge;
+  if (g.gaugeAddr != 0 && g.gaugeType != BoardConfig::GaugeType::Cw2017) {
+    // BQ27220 standard commands.
+    static constexpr struct {
+      uint8_t reg;
+      const char* name;
+    } kGauge[] = {{0x0A, "BatteryStatus"},    {0x08, "Voltage mV"},  {0x0C, "Current mA"},
+                  {0x14, "AverageCurrent mA"}, {0x10, "RemainingCap mAh"}, {0x12, "FullChargeCap mAh"},
+                  {0x3C, "DesignCap mAh"},     {0x2C, "SoC %"},       {0x2E, "SoH %"},
+                  {0x06, "Temp 0.1K"},         {0x2A, "CycleCount"},  {0x16, "TimeToEmpty min"}};
+    for (const auto& r : kGauge) {
+      uint16_t v = 0;
+      if (readReg16(g.gaugeAddr, r.reg, v)) {
+        Serial.printf("[BATT] gauge 0x%02X %-18s = %u (0x%04X, signed %d)\n", r.reg, r.name, v, v,
+                      static_cast<int16_t>(v));
+      } else {
+        Serial.printf("[BATT] gauge 0x%02X %-18s = read failed\n", r.reg, r.name);
+      }
+    }
+  }
+  if (g.chargerAddr != 0) {
+    char line[160];
+    int n = snprintf(line, sizeof(line), "[BATT] charger regs:");
+    for (uint8_t reg = 0x00; reg <= 0x14; ++reg) {
+      uint8_t v = 0;
+      if (readReg8(g.chargerAddr, reg, v)) {
+        n += snprintf(line + n, sizeof(line) - n, " %02X", v);
+      } else {
+        n += snprintf(line + n, sizeof(line) - n, " --");
+      }
+    }
+    Serial.println(line);
+  }
+#endif
+}
+
+bool BatteryMonitor::configureGaugeCapacity(uint16_t mAh) const {
+#if FREEINK_BATTERY_I2C_GAUGE
+  const auto& g = BoardConfig::ACTIVE.batteryGauge;
+  if (g.gaugeAddr == 0 || g.gaugeType == BoardConfig::GaugeType::Cw2017 || mAh < 100 || mAh > 10000) return false;
+  const uint8_t a = g.gaugeAddr;
+  uint16_t design = 0, fcc = 0;
+  if (!readReg16(a, 0x3C, design) || !readReg16(a, 0x12, fcc)) {
+    Serial.println("[BATT] cfg: gauge not responding");
+    return false;
+  }
+  if (design == mAh && fcc <= mAh) {
+    // FCC <= design is normal once the gauge has learned the cell's capacity.
+    return true;
+  }
+  Serial.printf("[BATT] cfg: design %u / FCC %u -> %u mAh\n", design, fcc, mAh);
+
+  uint16_t op = 0;
+  auto unlock = [&]() -> uint8_t {
+    bq27220Control(a, 0x0414);
+    delay(20);
+    bq27220Control(a, 0x3672);
+    delay(100);
+    bq27220Control(a, 0xFFFF);
+    delay(20);
+    bq27220Control(a, 0xFFFF);
+    delay(100);
+    return bq27220OpStatus(a, op) ? static_cast<uint8_t>((op >> 1) & 3) : 3;
+  };
+  auto waitInitComp = [&]() {
+    for (int i = 0; i < 2000; ++i) {
+      if (bq27220OpStatus(a, op) && (op & (1u << 5))) return true;
+      delay(1);
+    }
+    return false;
+  };
+
+  if (unlock() == 3) {
+    Serial.println("[BATT] cfg: unseal failed");
+    return false;
+  }
+  // Reset first (as the vendor provisioning does): data memory edits made
+  // after the reset are then what EXIT_CFG_UPDATE_REINIT computes SoC from.
+  bq27220Control(a, 0x0041);
+  delay(100);
+  if (!waitInitComp()) Serial.println("[BATT] cfg: INITCOMP timeout after reset");
+  const uint8_t sec = unlock();
+  if (sec != 1 && sec != 2) {
+    Serial.printf("[BATT] cfg: unlock after reset failed (op=0x%04X)\n", op);
+    bq27220Control(a, 0x0030);
+    return false;
+  }
+
+  const uint8_t enter[2] = {0x90, 0x00};  // ENTER_CFG_UPDATE
+  writeBytes(a, 0x3E, enter, 2);
+  if (!bq27220WaitCfgUpdate(a, true)) {
+    Serial.println("[BATT] cfg: CFG_UPDATE not entered");
+    bq27220Control(a, 0x0030);
+    return false;
+  }
+  const bool ok = bq27220WriteDm16(a, 0x929D, mAh) &&  // CEDV profile 1 Full Charge Capacity
+                  bq27220WriteDm16(a, 0x929F, mAh);    // CEDV profile 1 Design Capacity
+  bq27220Control(a, 0x0091);                           // EXIT_CFG_UPDATE_REINIT
+  delay(100);
+  const bool exited = bq27220WaitCfgUpdate(a, false);
+  waitInitComp();
+  bq27220Control(a, 0x0030);  // SEALED
+  delay(20);
+
+  uint16_t soc = 0;
+  readReg16(a, 0x3C, design);
+  readReg16(a, 0x12, fcc);
+  readReg16(a, 0x2C, soc);
+  Serial.printf("[BATT] cfg: writes %s, exit %s -> design %u, FCC %u, SoC %u%%\n", ok ? "ok" : "FAILED",
+                exited ? "ok" : "FAILED", design, fcc, soc);
+  return ok && exited && design == mAh;
+#else
+  (void)mAh;
+  return false;
+#endif
 }
 
 bool BatteryMonitor::requestShutdown() const {
