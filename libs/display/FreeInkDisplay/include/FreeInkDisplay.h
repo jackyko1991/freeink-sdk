@@ -221,7 +221,8 @@ class FreeInkDisplay {
   bool displayGrayRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   // Raw 8-bit gray pixels into a physical rectangle (see PanelDriver).
   bool supportsGray8() const;
-  bool displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool quality);
+  // mode: 0 = text, 1 = quality, 2 = fast B/W, no wait (see PanelDriver).
+  bool displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t mode);
 
   void refreshDisplay(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
 

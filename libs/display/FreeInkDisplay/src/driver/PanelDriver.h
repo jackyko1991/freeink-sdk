@@ -138,11 +138,13 @@ class PanelDriver {
   }
   // Push raw 8-bit gray pixels (0 black .. 255 white, row-major, w*h, physical
   // orientation) into a physical rectangle over the B/W frame `fb`, using the
-  // panel's multi-level waveform (quality=false: text LUT, true: quality LUT).
+  // panel's multi-level waveform. mode: 0 = text LUT, 1 = quality LUT,
+  // 2 = fast B/W LUT without waiting for the refresh to finish (for small
+  // pure black/white overlays such as a "Loading" badge).
   virtual bool supportsGray8() const { return false; }
   virtual bool displayGray8Region(EpdBus& bus, const uint8_t* fb, const uint8_t* gray, uint16_t x, uint16_t y,
-                                  uint16_t w, uint16_t h, bool quality) {
-    (void)bus; (void)fb; (void)gray; (void)x; (void)y; (void)w; (void)h; (void)quality;
+                                  uint16_t w, uint16_t h, uint8_t mode) {
+    (void)bus; (void)fb; (void)gray; (void)x; (void)y; (void)w; (void)h; (void)mode;
     return false;
   }
 

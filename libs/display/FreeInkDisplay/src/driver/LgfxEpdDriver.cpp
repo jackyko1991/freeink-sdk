@@ -315,7 +315,7 @@ bool LgfxEpdDriver::supportsGray8() const {
 }
 
 bool LgfxEpdDriver::displayGray8Region(EpdBus& bus, const uint8_t* fb, const uint8_t* gray, uint16_t x, uint16_t y,
-                                       uint16_t w, uint16_t h, bool quality) {
+                                       uint16_t w, uint16_t h, uint8_t mode) {
   (void)bus;
 #if FREEINK_DRIVER_LGFX_EPD
   if (!g_canvas || !gray || w == 0 || h == 0 || x + w > g_w || y + h > g_h) return false;
@@ -326,11 +326,13 @@ bool LgfxEpdDriver::displayGray8Region(EpdBus& bus, const uint8_t* fb, const uin
     memcpy(dst + static_cast<uint32_t>(y + row) * g_w + x, gray + static_cast<uint32_t>(row) * w, w);
   }
   g_dev.waitDisplay();
-  g_dev.setEpdMode(quality ? lgfx::epd_mode::epd_quality : lgfx::epd_mode::epd_text);
+  g_dev.setEpdMode(mode == 1 ? lgfx::epd_mode::epd_quality
+                             : (mode == 2 ? lgfx::epd_mode::epd_fast : lgfx::epd_mode::epd_text));
   g_dev.setClipRect(x, y, w, h);
   g_canvas->pushSprite(0, 0);
   g_dev.clearClipRect();
-  g_dev.waitDisplay();
+  // Fast overlays return while the panel refreshes; the next push waits.
+  if (mode != 2) g_dev.waitDisplay();
   g_dev.setEpdMode(lgfx::epd_mode::epd_fast);
   return true;
 #else
@@ -340,7 +342,7 @@ bool LgfxEpdDriver::displayGray8Region(EpdBus& bus, const uint8_t* fb, const uin
   (void)y;
   (void)w;
   (void)h;
-  (void)quality;
+  (void)mode;
   return false;
 #endif
 }

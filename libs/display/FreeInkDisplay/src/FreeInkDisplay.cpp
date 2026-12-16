@@ -786,10 +786,10 @@ bool FreeInkDisplay::displayGrayRegion(uint16_t x, uint16_t y, uint16_t w, uint1
 bool FreeInkDisplay::supportsGray8() const { return _driver && _driver->supportsGray8() && !_inverted; }
 
 bool FreeInkDisplay::displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
-                                        bool quality) {
+                                        uint8_t mode) {
   if (_inverted) return false;
   syncPendingAsync();
-  if (!_driver->displayGray8Region(_bus, frameBuffer, gray, x, y, w, h, quality)) return false;
+  if (!_driver->displayGray8Region(_bus, frameBuffer, gray, x, y, w, h, mode)) return false;
   _shadowValid = false;
   _redRamSynced = false;
   return true;
