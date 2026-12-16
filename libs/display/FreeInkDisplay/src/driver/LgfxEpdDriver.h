@@ -47,6 +47,10 @@ class LgfxEpdDriver : public PanelDriver {
                                 uint16_t numRows) override;
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+  bool displayGrayRegion(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+  bool supportsGray8() const override;
+  bool displayGray8Region(EpdBus& bus, const uint8_t* fb, const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w,
+                          uint16_t h, bool quality) override;
 
  private:
   const LgfxEpdConfig& _cfg;

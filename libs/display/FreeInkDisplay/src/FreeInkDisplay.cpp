@@ -774,6 +774,27 @@ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* 
   _driver->displayGray(_bus, frameBuffer, turnOffScreen, lut, factoryMode);
 }
 
+bool FreeInkDisplay::displayGrayRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  if (_inverted) return false;
+  syncPendingAsync();
+  if (!_driver->displayGrayRegion(_bus, frameBuffer, x, y, w, h)) return false;
+  _shadowValid = false;
+  _redRamSynced = false;
+  return true;
+}
+
+bool FreeInkDisplay::supportsGray8() const { return _driver && _driver->supportsGray8() && !_inverted; }
+
+bool FreeInkDisplay::displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                        bool quality) {
+  if (_inverted) return false;
+  syncPendingAsync();
+  if (!_driver->displayGray8Region(_bus, frameBuffer, gray, x, y, w, h, quality)) return false;
+  _shadowValid = false;
+  _redRamSynced = false;
+  return true;
+}
+
 void FreeInkDisplay::refreshDisplay(RefreshMode mode, bool turnOffScreen) { displayBuffer(mode, turnOffScreen); }
 
 void FreeInkDisplay::copyGrayscaleBuffers(const uint8_t* lsbBuffer, const uint8_t* msbBuffer) {

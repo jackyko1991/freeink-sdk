@@ -216,6 +216,12 @@ class FreeInkDisplay {
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
+  // Gray push limited to a physical rectangle with the panel's true multi-level
+  // waveform. Returns false if the driver doesn't support it.
+  bool displayGrayRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+  // Raw 8-bit gray pixels into a physical rectangle (see PanelDriver).
+  bool supportsGray8() const;
+  bool displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool quality);
 
   void refreshDisplay(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
 
