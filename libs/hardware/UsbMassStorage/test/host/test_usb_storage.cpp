@@ -1,205 +1,225 @@
+// Host test for the TinyUSB MSC engine: drives the device callbacks the way
+// the USB task does, against an in-memory card. Background read-ahead and
+// write-behind run on real threads (see stubs/freertos).
 #include <Arduino.h>
 #include <USB.h>
-#include <USBMSC.h>
+#include <esp32-hal-tinyusb.h>
 
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
-#include <thread>
 
 #include "UsbMassStorage.h"
 
 std::atomic<bool> mounted{true};
 std::atomic<bool> suspended{false};
 std::atomic<unsigned> disconnects{0};
+std::atomic<uint8_t> lastSenseKey{0};
 extern "C" bool tud_mounted() { return mounted; }
 extern "C" bool tud_suspended() { return suspended; }
 extern "C" bool tud_disconnect() {
   ++disconnects;
   return true;
 }
+extern "C" bool tud_msc_set_sense(uint8_t, uint8_t key, uint8_t, uint8_t) {
+  lastSenseKey = key;
+  return true;
+}
+
+namespace {
+
+constexpr uint32_t kSectors = 256;
+constexpr uint32_t kBlock = 512;
 
 struct Card final : FsBlockDeviceInterface {
-  std::array<uint8_t, 2048> data{};
   std::mutex mutex;
-  std::condition_variable changed;
-  bool holdWrite = false;
-  bool writing = false;
-  bool released = false;
-  bool syncOk = true;
-  bool readOk = true;
-  bool writeOk = true;
-  unsigned reads = 0;
-  unsigned writes = 0;
-  unsigned syncs = 0;
-  unsigned sequence = 0;
-  unsigned lastWriteSequence = 0;
-  unsigned lastSyncSequence = 0;
-  Sector_t sectors = 4;
-  Sector_t lastWriteSector = 0;
-  size_t lastWriteCount = 0;
+  std::array<uint8_t, kSectors * kBlock> data{};
+  std::atomic<bool> readOk{true}, writeOk{true}, syncOk{true};
+  std::atomic<unsigned> reads{0}, writes{0}, syncs{0};
   bool readSector(Sector_t sector, uint8_t* buffer) override { return readSectors(sector, buffer, 1); }
   bool readSectors(Sector_t sector, uint8_t* buffer, size_t count) override {
+    std::lock_guard<std::mutex> lock(mutex);
     ++reads;
     if (!readOk) return false;
-    assert((sector + count) * 512 <= data.size());
-    std::memcpy(buffer, data.data() + sector * 512, count * 512);
+    assert(sector + count <= kSectors);
+    std::memcpy(buffer, data.data() + sector * kBlock, count * kBlock);
     return true;
   }
   bool writeSector(Sector_t sector, const uint8_t* buffer) override { return writeSectors(sector, buffer, 1); }
   bool writeSectors(Sector_t sector, const uint8_t* buffer, size_t count) override {
-    std::unique_lock<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(mutex);
     ++writes;
-    lastWriteSequence = ++sequence;
     if (!writeOk) return false;
-    writing = true;
-    changed.notify_all();
-    if (holdWrite) changed.wait(lock, [&] { return released; });
-    assert((sector + count) * 512 <= data.size());
-    std::memcpy(data.data() + sector * 512, buffer, count * 512);
-    lastWriteSector = sector;
-    lastWriteCount = count;
-    writing = false;
+    assert(sector + count <= kSectors);
+    std::memcpy(data.data() + sector * kBlock, buffer, count * kBlock);
     return true;
   }
-  Sector_t sectorCount() override { return sectors; }
+  Sector_t sectorCount() override { return kSectors; }
   bool syncDevice() override {
-    std::lock_guard<std::mutex> lock(mutex);
-    assert(!writing);
     ++syncs;
-    lastSyncSequence = ++sequence;
     return syncOk;
+  }
+  uint8_t at(uint32_t sector) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return data[sector * kBlock];
   }
 };
 
-int main() {
+using Sector = std::array<uint8_t, kBlock>;
+Sector filled(uint8_t value) {
+  Sector s;
+  s.fill(value);
+  return s;
+}
+
+int32_t hostWrite(uint32_t lba, Sector s) { return tud_msc_write10_cb(0, lba, 0, s.data(), kBlock); }
+int32_t hostRead(uint32_t lba, Sector& s) { return tud_msc_read10_cb(0, lba, 0, s.data(), kBlock); }
+int32_t hostSync() {
+  const uint8_t cmd[16] = {0x35};  // SYNCHRONIZE CACHE (10)
+  return tud_msc_scsi_cb(0, cmd, nullptr, 0);
+}
+bool hostEject() { return tud_msc_start_stop_cb(0, 0, false, true); }
+
+using State = freeink::UsbMassStorageState;
+
+void startFails() {
   freeink::UsbMassStorage storage;
   Card card;
   USB.beginOk = false;
   assert(!storage.begin(&card));
+  assert(!storage.active());
   USB.beginOk = true;
-  assert(storage.begin(&card));
-  assert(storage.state() == freeink::UsbMassStorageState::Connected);
-  suspended = true;
-  assert(storage.hostSuspended());
-  assert(storage.state() == freeink::UsbMassStorageState::Connected);
-  suspended = false;
-  std::array<uint8_t, 512> payload;
-  payload.fill(0xA5);
-  card.data.fill(0x7E);
-  assert(USBMSC::write(0, 510, payload.data(), 4) == 4);
-  assert(card.syncs == 1);
-  for (size_t i = 0; i < card.data.size(); ++i) assert(card.data[i] == (i >= 510 && i < 514 ? 0xA5 : 0x7E));
-  // An aligned USB buffer stays one multi-sector device operation with one
-  // checked sync, rather than becoming separately stopped sector writes.
-  std::array<uint8_t, 1024> blocks;
-  blocks.fill(0xA5);
-  const auto priorWrites = card.writes;
-  const auto priorSyncs = card.syncs;
-  assert(USBMSC::write(1, 0, blocks.data(), blocks.size()) == 1024);
-  assert(card.writes == priorWrites + 1);
-  assert(card.lastWriteSector == 1 && card.lastWriteCount == 2);
-  assert(card.syncs == priorSyncs + 1);
-  assert(card.lastSyncSequence == card.lastWriteSequence + 1);
-  const auto before = card.data;
-  const auto beforeReads = card.reads;
-  const auto beforeWrites = card.writes;
-  assert(USBMSC::write(3, 500, payload.data(), 13) == -1);
-  assert(storage.state() == freeink::UsbMassStorageState::IoError);
-  // A bad range intentionally closes admission, including otherwise valid
-  // requests that arrive afterwards. Neither path may touch the device.
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
-  assert(USBMSC::read(0, 0, payload.data(), payload.size()) == -1);
-  assert(card.writes == beforeWrites && card.reads == beforeReads);
-  assert(card.data == before);
-  assert(storage.end());
+}
 
+void writeIsReadBackAndSynced() {
+  freeink::UsbMassStorage storage;
+  Card card;
   assert(storage.begin(&card));
-  card.readOk = false;
-  assert(USBMSC::read(0, 0, payload.data(), payload.size()) == -1);
-  assert(storage.state() == freeink::UsbMassStorageState::IoError);
-  const auto failedReads = card.reads;
-  card.readOk = true;
-  assert(USBMSC::read(0, 0, payload.data(), payload.size()) == -1);
-  assert(card.reads == failedReads);
+  assert(storage.state() == State::Connected);
+  assert(tud_msc_test_unit_ready_cb(0));
+  assert(hostWrite(5, filled(0xA5)) == kBlock);
+  // A read must see an acknowledged write even before it reaches the card.
+  Sector back{};
+  assert(hostRead(5, back) == kBlock && back == filled(0xA5));
+  const unsigned syncs = card.syncs;
+  assert(hostSync() == 0);
+  assert(card.at(5) == 0xA5 && card.syncs == syncs + 1);
+  assert(storage.state() == State::Accessed);
   assert(storage.end());
+  assert(!storage.active());
+}
 
+void endFlushesPendingWrites() {
+  freeink::UsbMassStorage storage;
+  Card card;
+  assert(storage.begin(&card));
+  assert(hostWrite(7, filled(0x11)) == kBlock);
+  const unsigned before = disconnects;
+  assert(storage.end());
+  assert(disconnects == before + 1);
+  assert(card.at(7) == 0x11);
+}
+
+void ejectFlushesAndEndsAccess() {
+  freeink::UsbMassStorage storage;
+  Card card;
+  assert(storage.begin(&card));
+  assert(hostWrite(9, filled(0x22)) == kBlock);
+  const unsigned syncs = card.syncs;
+  assert(hostEject());
+  assert(card.at(9) == 0x22 && card.syncs > syncs);
+  assert(storage.ejected() && storage.state() == State::Ejected);
+  const unsigned writes = card.writes;
+  assert(hostWrite(10, filled(0x33)) == -1);
+  assert(card.writes == writes);
+  assert(!tud_msc_test_unit_ready_cb(0));
+  assert(storage.end());
+}
+
+// The host was told the data was written: a card failure afterwards must stop
+// the session, refuse a clean eject and make end() report the loss.
+void lostWriteLatchesError() {
+  freeink::UsbMassStorage storage;
+  Card card;
   assert(storage.begin(&card));
   card.writeOk = false;
-  const auto beforeFailedWrite = card.data;
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
-  assert(storage.state() == freeink::UsbMassStorageState::IoError);
-  const auto failedWrites = card.writes;
+  assert(hostWrite(3, filled(0x44)) == kBlock);  // acknowledged, then lost
+  assert(hostSync() == -1);
+  assert(storage.state() == State::IoError);
+  const unsigned reads = card.reads;
+  Sector s{};
+  assert(hostRead(0, s) == -1);
+  assert(hostWrite(4, filled(0x55)) == -1);
+  assert(card.reads == reads);
+  assert(!hostEject());
+  assert(storage.state() == State::IoError);
   card.writeOk = true;
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
-  assert(card.writes == failedWrites && card.data == beforeFailedWrite);
-  assert(storage.end());
-
-  assert(storage.begin(&card));
-  card.syncOk = false;
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
-  assert(storage.state() == freeink::UsbMassStorageState::IoError);
-  assert(!USBMSC::startStop(0, false, true));
-  assert(storage.state() != freeink::UsbMassStorageState::Ejected);
   assert(!storage.end());
   assert(storage.active());
-  const auto writes = card.writes;
-  assert(USBMSC::write(1, 0, payload.data(), payload.size()) == -1);
-  assert(card.writes == writes);
+}
+
+void failedSyncRefusesEjectThenRetries() {
+  freeink::UsbMassStorage storage;
+  Card card;
+  assert(storage.begin(&card));
+  assert(hostWrite(2, filled(0x66)) == kBlock);
+  card.syncOk = false;
+  assert(!hostEject());
+  assert(storage.state() == State::IoError);
+  assert(!storage.ejected());
+  assert(!storage.end());
+  assert(storage.active());
   card.syncOk = true;
-  assert(storage.end());
+  assert(storage.end());  // nothing was lost: the flush can be retried
+  assert(card.at(2) == 0x66);
+}
 
+void readFailureLatchesError() {
+  freeink::UsbMassStorage storage;
+  Card card;
   assert(storage.begin(&card));
-  const auto syncs = card.syncs;
-  assert(USBMSC::startStop(0, false, true));
-  assert(card.syncs == syncs + 1);
-  assert(storage.state() == freeink::UsbMassStorageState::Ejected);
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
+  card.readOk = false;
+  Sector s{};
+  assert(hostRead(20, s) == -1);
+  assert(storage.state() == State::IoError);
+  card.readOk = true;
+  const unsigned reads = card.reads;
+  assert(hostRead(20, s) == -1);
+  assert(card.reads == reads);
   assert(storage.end());
+}
 
+void hostStateFollowsBus() {
+  freeink::UsbMassStorage storage;
+  Card card;
   assert(storage.begin(&card));
-  card.holdWrite = true;
-  std::thread writer([&] { assert(USBMSC::write(2, 0, payload.data(), payload.size()) == 512); });
-  {
-    std::unique_lock<std::mutex> lock(card.mutex);
-    card.changed.wait(lock, [&] { return card.writing; });
-  }
-  std::atomic<bool> ended{false};
-  const auto oldDisconnects = disconnects.load();
-  std::thread stop([&] {
-    assert(storage.end());
-    ended = true;
-  });
-  while (disconnects == oldDisconnects) std::this_thread::yield();
-  assert(!ended);
-  std::thread lateWriter([&] { assert(USBMSC::write(3, 0, payload.data(), payload.size()) == -1); });
-  {
-    std::lock_guard<std::mutex> lock(card.mutex);
-    card.released = true;
-    card.changed.notify_all();
-  }
-  writer.join();
-  stop.join();
-  lateWriter.join();
-  assert(ended);
-  for (size_t i = 1024; i < 1536; ++i) assert(card.data[i] == 0xA5);
-  for (size_t i = 1536; i < 2048; ++i) assert(card.data[i] == 0x7E);
-  assert(USBMSC::ends == 0);
-  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
-  assert(!USBMSC::startStop(0, false, true));
-  Card differentCapacity;
-  differentCapacity.sectors = 2;
-  assert(!storage.begin(&differentCapacity));
-  assert(!storage.active());
-  assert(Serial.output.find("capacity changed (4 -> 2 sectors)") != std::string::npos);
-  assert(Serial.output.find("restart before using a different-sized card") != std::string::npos);
-  assert(storage.begin(&card));
-  assert(storage.state() == freeink::UsbMassStorageState::Connected);
+  suspended = true;
+  assert(storage.hostSuspended());
+  assert(storage.state() == State::Connected);
+  suspended = false;
+  mounted = false;
+  assert(storage.state() == State::Disconnected);
+  mounted = true;
   assert(storage.end());
-  std::cout << "PASS: batched checked writes, latched errors, flush retry, "
-               "suspend ownership, I/O drain and capacity retry\n";
+}
+
+}  // namespace
+
+int main() {
+  startFails();
+  writeIsReadBackAndSynced();
+  endFlushesPendingWrites();
+  ejectFlushesAndEndsAccess();
+  lostWriteLatchesError();
+  failedSyncRefusesEjectThenRetries();
+  readFailureLatchesError();
+  hostStateFollowsBus();
+  std::cout << "PASS: write-behind read-back and flush, eject, latched write/sync/read errors, "
+               "flush retry, bus state\n";
+  std::cout.flush();
+  std::_Exit(0);  // the engine's worker threads run forever, as on the device
 }

@@ -287,13 +287,6 @@ class FreeInkDisplay {
   bool canUpdateGrayscaleWindow() const;
   bool displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
-  // Gray push limited to a physical rectangle with the panel's true multi-level
-  // waveform. Returns false if the driver doesn't support it.
-  bool displayGrayRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
-  // Raw 8-bit gray pixels into a physical rectangle (see PanelDriver).
-  bool supportsGray8() const;
-  // mode: 0 = text, 1 = quality, 2 = fast B/W, no wait (see PanelDriver).
-  bool displayGray8Region(const uint8_t* gray, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t mode);
   void displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH);
 
   void refreshDisplay(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);

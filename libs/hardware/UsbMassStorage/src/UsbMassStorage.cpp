@@ -135,7 +135,11 @@ void writerLoop(void*) {
     const bool ok = dev && dev->writeSectors(todo->lba, todo->buf, todo->n);
     invalidateRead(todo->lba, todo->n);  // a prefetch may have read the old data
     xSemaphoreGive(gCardMtx);
-    if (!ok) gWriteFails++;
+    if (!ok) {
+      gWriteFails++;
+      // The host was already told this data was written: stop the session.
+      if (gOwner) gOwner->markIoError();
+    }
     xSemaphoreTake(gWMtx, portMAX_DELAY);
     todo->state = 0;
     xSemaphoreGive(gWMtx);
@@ -150,24 +154,26 @@ bool writesPending() {
 }
 
 // Wait (bounded, ~5 s) until every acknowledged write is on the card.
-void drainWrites() {
-  if (!gWriterTask) return;
+// False if writes are still pending when the wait ends.
+bool drainWrites() {
+  if (!gWriterTask) return true;
   for (int i = 0; i < 5000; i++) {
     xSemaphoreTake(gWMtx, portMAX_DELAY);
     for (auto& w : gW)
       if (w.state == 1) w.state = 2;
     const bool pending = writesPending();
     xSemaphoreGive(gWMtx);
-    if (!pending) return;
+    if (!pending) return true;
     xTaskNotifyGive(gWriterTask);
     vTaskDelay(1);
   }
+  return false;
 }
 
 int32_t doRead(uint32_t lba, uint8_t* out, uint32_t ns) {
   FsBlockDeviceInterface* dev = gDev;
   if (!dev) return -1;
-  drainWrites();  // reads must see every acknowledged write
+  if (!drainWrites()) return -1;  // reads must see every acknowledged write
   xSemaphoreTake(gCardMtx, portMAX_DELAY);
   bool ok = false, hit = false;
   uint32_t slotEnd = 0;
@@ -225,13 +231,15 @@ int32_t doWrite(uint32_t lba, const uint8_t* in, uint32_t ns) {
   }
 }
 
-void syncCard() {
+// True when every acknowledged write is on the card and the card is synced.
+bool syncCard() {
   drainWrites();
   FsBlockDeviceInterface* dev = gDev;
-  if (!dev) return;
+  if (!dev) return false;
   xSemaphoreTake(gCardMtx, portMAX_DELAY);
-  dev->syncDevice();
+  const bool synced = dev->syncDevice();
   xSemaphoreGive(gCardMtx);
+  return synced && gWriteFails.load() == 0 && !writesPending();
 }
 
 bool allocBuffers() {
@@ -240,12 +248,12 @@ bool allocBuffers() {
   if (!gWSpace) gWSpace = xSemaphoreCreateCounting(8, 0);
   for (auto& r : gR)
     if (!r.buf)
-      r.buf = static_cast<uint8_t*>(
-          heap_caps_malloc(kReadAheadSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      r.buf =
+          static_cast<uint8_t*>(heap_caps_malloc(kReadAheadSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   for (auto& w : gW)
     if (!w.buf)
-      w.buf = static_cast<uint8_t*>(
-          heap_caps_malloc(kWriteSlotSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      w.buf =
+          static_cast<uint8_t*>(heap_caps_malloc(kWriteSlotSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   if (!gCardMtx || !gWMtx || !gWSpace || !gW[0].buf || !gW[1].buf) return false;
   if (!gPrefetchTask) xTaskCreatePinnedToCore(prefetchLoop, "msc_ra", 3072, nullptr, 5, &gPrefetchTask, 1);
   if (!gWriterTask) xTaskCreatePinnedToCore(writerLoop, "msc_wr", 3072, nullptr, 5, &gWriterTask, 1);
@@ -259,7 +267,7 @@ uint16_t loadDescriptor(uint8_t* dst, uint8_t* itf) {
   uint8_t ep_num = tinyusb_get_free_duplex_endpoint();
   TU_VERIFY(ep_num != 0);
   uint8_t descriptor[TUD_MSC_DESC_LEN] = {
-      TUD_MSC_DESCRIPTOR(*itf, str_index, ep_num, (uint8_t)(0x80 | ep_num), CFG_TUD_ENDOINT_SIZE)};
+      TUD_MSC_DESCRIPTOR(*itf, str_index, ep_num, (uint8_t)(0x80 | ep_num), CFG_TUD_ENDPOINT_SIZE)};
   *itf += 1;
   memcpy(dst, descriptor, TUD_MSC_DESC_LEN);
   return TUD_MSC_DESC_LEN;
@@ -300,7 +308,10 @@ void tud_msc_capacity_cb(uint8_t lun, uint32_t* block_count, uint16_t* block_siz
 
 bool tud_msc_start_stop_cb(uint8_t, uint8_t, bool start, bool load_eject) {
   if (!start && load_eject) {  // the computer's "Eject"
-    syncCard();
+    if (!syncCard()) {
+      if (gOwner) gOwner->markIoError();
+      return false;  // the data is not safe on the card: refuse
+    }
     gMedia = false;
     if (gOwner) gOwner->markEjected();
   }
@@ -345,8 +356,10 @@ int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const scsi_cmd[16], void*, uint16_t
     case SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL:
       return 0;
     case 0x35:  // SYNCHRONIZE CACHE (10): put buffered writes on the card
-      syncCard();
-      return 0;
+      if (syncCard()) return 0;
+      if (gOwner) gOwner->markIoError();
+      tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);  // write error
+      return -1;
     default:
       tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
       return -1;
@@ -390,18 +403,10 @@ bool UsbMassStorage::end() {
   if (!_active) return true;
   gMedia = false;
   tud_disconnect();
-  syncCard();  // flush anything the host already handed us
-  // Let a callback already running on the TinyUSB task finish (bounded).
+  // Let a callback already running on the TinyUSB task finish (bounded), then
+  // flush everything the host was told is written.
   for (int i = 0; i < 200 && gBusy.load() > 0; ++i) delay(5);
-  drainWrites();
-  FsBlockDeviceInterface* dev = gDev;
-  bool ok = dev != nullptr && gWriteFails.load() == 0;
-  if (dev) {
-    xSemaphoreTake(gCardMtx, portMAX_DELAY);
-    ok = dev->syncDevice() && ok;
-    xSemaphoreGive(gCardMtx);
-  }
-  if (!ok) {
+  if (!syncCard()) {
     markIoError();
     return false;  // keep the session: the caller must not reset the card
   }

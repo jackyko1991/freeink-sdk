@@ -109,13 +109,8 @@ public:
     // power is applied, or via the physical power button — no firmware
     // involvement needed for that direction.
     // Returns true if the shutdown request was written; false if refused
-    // (external power present) or unsupported (no charger IC / I2C failure).
+    // (external power present) or unsupported (no BQ25896 charger / I2C failure).
     bool requestShutdown() const;
-
-    // External (USB/VBUS) power presence from the charger IC (BQ25896 PG_STAT).
-    // One I2C register read. Returns false when it can't be observed (no
-    // charger IC, non-gauge board, or I2C failure); `present` is then untouched.
-    bool readExternalPower(bool& present) const;
 
     // One BQ27220 telemetry snapshot for battery-history logging. Fields
     // that fail to read stay at their defaults; returns false when the

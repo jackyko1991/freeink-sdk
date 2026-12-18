@@ -1129,20 +1129,6 @@ bool BatteryMonitor::isExternalPowerPresent(bool* known) const {
   return false;
 }
 
-bool BatteryMonitor::readExternalPower(bool& present) const {
-#if FREEINK_BATTERY_I2C_GAUGE
-  if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
-    bool known = false;
-    const bool ext = readChargerExternalPower(known);
-    if (!known) return false;
-    present = ext;
-    return true;
-  }
-#endif
-  (void)present;
-  return false;
-}
-
 bool BatteryMonitor::readGaugeSample(GaugeSample& out) const {
 #if FREEINK_BATTERY_I2C_GAUGE
   const auto& g = BoardConfig::ACTIVE.batteryGauge;
@@ -1284,7 +1270,8 @@ bool BatteryMonitor::configureGaugeCapacity(uint16_t mAh) const {
 bool BatteryMonitor::requestShutdown() const {
 #if FREEINK_BATTERY_I2C_GAUGE
   const auto& g = BoardConfig::ACTIVE.batteryGauge;
-  if (g.chargerAddr == 0) return false;  // no charger IC on this board (e.g. X3, ADC boards)
+  // REG09 BATFET_DIS is a BQ25896 register: other chargers are left alone.
+  if (g.chargerAddr == 0 || g.chargerType != BoardConfig::ChargerType::Bq25896) return false;
 
   bool externalPowerKnown = false;
   const bool externalPower = readChargerExternalPower(externalPowerKnown);
