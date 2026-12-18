@@ -75,6 +75,20 @@ class SDCardManager {
   using PowerHook = void (*)();
   void setPowerHook(PowerHook hook) { _powerHook = hook; }
 
+#if !FREEINK_SD_SDMMC && USE_BLOCK_DEVICE_INTERFACE
+  // SPI card as a raw 512-byte sector device, for USB-MSC ("USB Transfer").
+  // Null when not mounted. Call unmountForUsb() first: it writes out SdFat's
+  // cached sectors and detaches the volume, so any filesystem call made while
+  // the host owns the card fails without touching it. The volume stays
+  // unmounted until begin() runs again (the app restarts after USB mode).
+  FsBlockDeviceInterface* rawBlockDevice() { return initialized ? sd.card() : nullptr; }
+  bool unmountForUsb() {
+    if (!initialized) return false;
+    vol().end();  // volume only (flushes its cache, then forgets it); SdFat's sd.end() would also shut the card
+    return sd.card()->syncDevice();
+  }
+#endif
+
 #if FREEINK_SD_SDMMC
   // The raw SDMMC block device (512-byte sector I/O) backing the volume, for
   // exposing the card over USB-MSC ("USB Transfer" mode). Null until begin()

@@ -42,6 +42,17 @@ class UsbMassStorage {
   // on unplug / host eject — the caller's cue to end() and remount the FS.
   bool hostConnected() const;
 
+  // True once the host sent "Eject" for the disk (START/STOP UNIT with
+  // load_eject). The USB link itself may stay up (CDC serial), so this, not
+  // hostConnected(), is the cue that the user is done.
+  bool ejected() const;
+
+  // Diagnostics: transfer counters, passed to `out` as one line when changed.
+  static void logStats(void (*out)(const char* line));
+
+  // KB the computer has written to the card since begin() (for a progress line).
+  static uint32_t writtenKb();
+
  private:
   bool _active = false;
 };
@@ -55,6 +66,8 @@ class UsbMassStorage {
  public:
   bool active() const { return false; }
   bool hostConnected() const { return false; }
+  bool ejected() const { return false; }
+  static uint32_t writtenKb() { return 0; }
 };
 }  // namespace freeink
 
