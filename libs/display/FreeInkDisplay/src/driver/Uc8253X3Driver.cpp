@@ -1,8 +1,10 @@
 #include "Uc8253X3Driver.h"
 
+
 #include <BoardConfig.h>
 
 #include "../lut/Uc8253X3Luts.h"
+#include "../lut/UltraChipDirectGrayLuts.h"
 
 namespace freeink {
 namespace {
@@ -32,9 +34,13 @@ constexpr uint8_t CMD_LV_SELECTION = 0xE1;
 constexpr uint8_t CMD_PARTIAL_WINDOW = 0x90;
 constexpr uint8_t CMD_PARTIAL_IN = 0x91;
 constexpr uint8_t CMD_PARTIAL_OUT = 0x92;
+
 }  // namespace
 
 const Uc8253X3Config& uc8253X3DefaultConfig() {
+  static constexpr Uc8253LutBank directGray = {
+      kUltraChipDirectGray[0], kUltraChipDirectGray[4], kUltraChipDirectGray[2],
+      kUltraChipDirectGray[3], kUltraChipDirectGray[1]};
   static const Uc8253X3Config cfg = {
       {lut_x3_vcom_normal, lut_x3_ww_normal, lut_x3_bw_normal, lut_x3_wb_normal, lut_x3_bb_normal},
       {lut_x3_vcom_half, lut_x3_ww_half, lut_x3_bw_half, lut_x3_wb_half, lut_x3_bb_half},
@@ -43,11 +49,8 @@ const Uc8253X3Config& uc8253X3DefaultConfig() {
       {lut_x3_vcom_gc, lut_x3_ww_gc, lut_x3_bw_gc, lut_x3_wb_gc, lut_x3_bb_gc},
       {lut_x3_vcom_aa_pre_bw_mid, lut_x3_ww_aa_pre_bw_mid, lut_x3_bw_aa_pre_bw_mid, lut_x3_wb_aa_pre_bw_mid,
        lut_x3_bb_aa_pre_bw_mid},
-      {lut_x3_vcom_factory_p1, lut_x3_ww_factory_p1, lut_x3_bw_factory_p1, lut_x3_wb_factory_p1,
-       lut_x3_bb_factory_p1},
-      {lut_x3_vcom_factory_p2, lut_x3_ww_factory_p2, lut_x3_bw_factory_p2, lut_x3_wb_factory_p2,
-       lut_x3_bb_factory_p2},
       42,  // controller accepts 42 bytes of each 43-byte array
+      &directGray,
   };
   return cfg;
 }
@@ -82,19 +85,31 @@ void Uc8253X3Driver::loadBankCdi(EpdBus& bus, uint8_t cdi0, uint8_t cdi1, const 
   loadBank(bus, bank);
 }
 
-void Uc8253X3Driver::triggerRefresh(EpdBus& bus, bool turnOff) {
+void Uc8253X3Driver::triggerRefresh(EpdBus &bus, bool turnOff,
+                                    const char *label) {
   if (!_isScreenOn) {
     bus.cmd(CMD_POWER_ON);
     bus.waitBusy(" X3_PON");
     _isScreenOn = true;
   }
   bus.cmd(CMD_DISPLAY_REFRESH);
-  bus.waitBusy(" X3_DRF");
+  bus.waitBusy(label);
   if (turnOff) {
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" X3_POF");
     _isScreenOn = false;
   }
+}
+
+void Uc8253X3Driver::grayWindowIn(EpdBus &bus) {
+  const uint16_t xEnd = _w - 1;
+  const uint16_t yEnd = _h - 1;
+  const uint8_t window[9] = {
+      0, 0, static_cast<uint8_t>(xEnd >> 8), static_cast<uint8_t>(xEnd),
+      0, 0, static_cast<uint8_t>(yEnd >> 8), static_cast<uint8_t>(yEnd),
+      1};
+  bus.cmd(CMD_PARTIAL_IN);
+  bus.cmdData(CMD_PARTIAL_WINDOW, window, sizeof(window));
 }
 
 void Uc8253X3Driver::initController(EpdBus& bus) {
@@ -149,16 +164,23 @@ void Uc8253X3Driver::begin(EpdBus& bus) {
   _forcedConditionPassesNext = 0;
   _inGrayscaleMode = false;
   _grayState = {};
+  _absoluteInput = false;
+  _directGrayPass = false;
+  _directGrayOnPanel = false;
   initController(bus);
 }
 
 void Uc8253X3Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
-  displayStart(bus, fb, prev, mode, turnOff);
-  displayFinish(bus, fb);
-}
-
-bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
   (void)prev;
+  const bool leavingDirectGray = _directGrayOnPanel;
+  _absoluteInput = false;
+  _directGrayPass = false;
+  if (_directGrayOnPanel) {
+    // Controller RAM contains selectors, not the displayed B/W baseline.
+    _directGrayOnPanel = false;
+    _redRamSynced = false;
+    _inGrayscaleMode = false;
+  }
   if (!_isScreenOn && !turnOff) {
     mode = RefreshMode::Half;  // wake transition gets a stronger waveform
   }
@@ -173,6 +195,16 @@ bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
       (!fastMode && !halfMode) || !_redRamSynced || _initialFullSyncsRemaining > 0 || forcedFullSync;
   const bool doHalfSync = halfMode && !doFullSync;
   _grayState.lastBaseWasPartial = !doFullSync;
+
+  if (leavingDirectGray && doFullSync) {
+    // Establish the destination before the full recovery's visible flash.
+    // HALF pairs WW==BW and WB==BB, making its drive independent of old RAM.
+    loadBankCdi(bus, 0xA9, 0x07, _cfg.half);
+    grayWindowIn(bus);
+    bus.sendPlaneFlipped(CMD_DTM2, fb, _h, _wb);
+    bus.cmd(CMD_PARTIAL_OUT);
+    triggerRefresh(bus, false, " X3_BW_TARGET_DRF");
+  }
 
   if (doFullSync) {
     // _full OEM bank from a white DTM1 baseline (no software prev-frame buffer).
@@ -190,40 +222,15 @@ bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
     bus.sendPlaneFlipped(CMD_DTM2, fb, _h, _wb);
   }
 
-  // doFullSync re-powers the charge pump even if already on (higher current).
-  if (!_isScreenOn || doFullSync) {
+  // PON only when the rails are down: a redundant PON on a powered UC8253 gives
+  // no BUSY LOW edge, so the X3TwoPhase wait burns its 1000 ms ceiling.
+  if (!_isScreenOn) {
     bus.cmd(CMD_POWER_ON);
     bus.waitBusy(" X3_PON");
     _isScreenOn = true;
   }
   bus.cmd(CMD_DISPLAY_REFRESH);
-  // Confirm the waveform actually started (BUSY dropped LOW) before handing the
-  // CPU back, so displayFinish()'s waitBusy() only rides out the second
-  // (LOW->HIGH) phase. Short timeout: a missed edge just falls through to the
-  // full two-phase wait in displayFinish().
-  {
-    const int8_t busyPin = bus.pins().busy;
-    const unsigned long t0 = millis();
-    while (digitalRead(busyPin) == HIGH && millis() - t0 < 50) delay(1);
-  }
-  _pendingTurnOff = turnOff;
-  _pendingDoFullSync = doFullSync;
-  _pendingFastMode = fastMode;
-  _pendingRefresh = true;
-  return true;
-}
-
-void Uc8253X3Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
-  if (!_pendingRefresh) return;
-  _pendingRefresh = false;
-  const bool turnOff = _pendingTurnOff;
-  const bool doFullSync = _pendingDoFullSync;
-  const bool fastMode = _pendingFastMode;
-
-  // ISR-backed wait: displayStart() already confirmed BUSY dropped LOW, so the
-  // waveform is running and waitRefreshComplete() will wake on the exact
-  // completion edge rather than polling at 1 ms granularity.
-  bus.waitRefreshComplete(" X3_DRF");
+  bus.waitBusy(" X3_DRF");
   if (turnOff) {
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" X3_POF");
@@ -234,7 +241,7 @@ void Uc8253X3Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
 
   uint8_t postConditionPasses = 0;
   if (doFullSync) {
-    if (_forceFullSyncNext) postConditionPasses = _forcedConditionPassesNext;
+    if (forcedFullSync) postConditionPasses = _forcedConditionPassesNext;
     else if (_initialFullSyncsRemaining == 1) postConditionPasses = 1;
   }
   if (postConditionPasses > 0) {
@@ -280,7 +287,26 @@ void Uc8253X3Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   _forcedConditionPassesNext = 0;
 }
 
+void Uc8253X3Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
+                                   bool turnOff) {
+  if (mode == GrayscaleMode::Direct && _cfg.directGray) {
+    // Stage complete planes before the only display activation. No B/W image is
+    // shown.
+    _absoluteInput = true;
+    _directGrayPass = true;
+    _grayState = {};
+    _redRamSynced = false;
+    _inGrayscaleMode = false;
+    bus.cmdData2(CMD_PANEL_SETTING, 0x3F, 0x0A);
+    return;
+  }
+  displayGrayscaleBase(bus, fb, fallback, turnOff);
+  _absoluteInput = mode == GrayscaleMode::Absolute;
+}
+
 void Uc8253X3Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
+  _absoluteInput = false;
+  _directGrayPass = false;
   // OEM V5.6.33 grayscale base update: write the new frame to DTM2 and fire
   // the "AA-pre-BW(mid)" bank as a differential refresh against the old frame
   // still held in DTM1. Changed pixels get the strong 0xAA/0x55 transition
@@ -360,6 +386,10 @@ void Uc8253X3Driver::preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, 
 }
 
 void Uc8253X3Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
+  if (_directGrayPass) {
+    writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb, 0, _h);
+    return;
+  }
   if (!lsb) {
     _grayState.lsbValid = false;
     return;
@@ -369,9 +399,14 @@ void Uc8253X3Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
   _grayState.lsbValid = true;
 }
 
-void Uc8253X3Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
-  if (!msb || !_grayState.lsbValid) return;
-  bus.sendPlaneFlipped(CMD_DTM2, msb, _h, _wb);  // MSB plane -> "new" RAM
+void Uc8253X3Driver::copyGrayscaleMsb(EpdBus &bus, const uint8_t *msb) {
+  if (!msb || !_grayState.lsbValid)
+    return;
+  if (_directGrayPass) {
+    writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb, 0, _h);
+    return;
+  }
+  bus.sendPlaneFlipped(CMD_DTM2, msb, _h, _wb); // MSB plane -> "new" RAM
   bus.cmd(CMD_DATA_STOP);
 }
 
@@ -398,11 +433,11 @@ void Uc8253X3Driver::writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, cons
   bus.cmd(CMD_PARTIAL_IN);
   bus.cmdData(CMD_PARTIAL_WINDOW, win, 9);
   bus.cmd(ramCmd);
-  bus.beginTxn();
+  auto txn = bus.beginTxn();
   for (int r = static_cast<int>(numRows) - 1; r >= 0; r--) {
-    bus.rawWriteBytes(rows + static_cast<uint32_t>(r) * _wb, _wb);
+    txn.writeBytes(rows + static_cast<uint32_t>(r) * _wb, _wb);
   }
-  bus.endTxn();
+  txn.end();
   bus.cmd(CMD_PARTIAL_OUT);
   if (plane == GrayPlane::Lsb) _grayState.lsbValid = true;
 }
@@ -413,15 +448,38 @@ void Uc8253X3Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   (void)lut;
   if (!_grayState.lsbValid) return;
 
+  if (_directGrayPass) {
+    bus.cmdData2(CMD_VCOM_DATA_INTERVAL, 0xA9, 0x07);
+    const auto& bank = *_cfg.directGray;
+    loadBank(bus, bank);
+    // Strip uploads leave the last band selected; refresh the entire visible
+    // panel.
+    grayWindowIn(bus);
+    triggerRefresh(bus, turnOff, " X3_DIRECT_GRAY_DRF");
+    bus.cmd(CMD_PARTIAL_OUT);
+    _directGrayOnPanel = true;
+    _absoluteInput = false;
+    _directGrayPass = false;
+    _grayState = {};
+    _redRamSynced = false;
+    _inGrayscaleMode = false;
+    _initialFullSyncsRemaining = 0;
+    _forceFullSyncNext = false;
+    _forcedConditionPassesNext = 0;
+    return;
+  }
+
   // Differential grayscale leaves the gray bank loaded, so the next BW turn must
   // revert first; factory absolute mode self-cleans.
-  _inGrayscaleMode = !factoryMode;
-  if (factoryMode) {
-    // NOT the OEM standalone grayscale: stock's "X3灰阶" banks (factoryP1/P2)
-    // require a dedicated grayscale panel init (PSR 3F 4A, PWR 43 00 78 78 17,
-    // VCOM 0x26 — different rails from the B/W init) plus their own DTM data
-    // framing. Running them on the B/W-mode rails washes the panel gray.
-    // Until that mode switch is ported, factory mode stays on the _full bank.
+  _inGrayscaleMode = _absoluteInput || !factoryMode;
+  if (_absoluteInput) {
+    // (DTM1, DTM2): 00 black, 10 dark, 01 light, 11 white. The B/W base
+    // already supplies the endpoints. Retain the two calibrated gray drives
+    // and idle both endpoints; no mask conversion or extra framebuffer is needed.
+    const Uc8253LutBank absoluteGc = {_cfg.gc.vcom, _cfg.gc.bb, _cfg.gc.bw, _cfg.gc.ww, _cfg.gc.bb};
+    loadBankCdi(bus, 0x29, 0x07, absoluteGc);
+  } else if (factoryMode) {
+    // Legacy factory calls retain their B/W bank; typed direct passes return above.
     loadBankCdi(bus, 0x29, 0x07, _cfg.full);
   } else {
     loadBankCdi(bus, 0x29, 0x07, _cfg.gc);  // OEM 4-level nudge bank
@@ -432,10 +490,27 @@ void Uc8253X3Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   _forceFullSyncNext = false;
   _forcedConditionPassesNext = 0;
   _grayState.lsbValid = false;
+  _absoluteInput = false;
+  _directGrayPass = false;
 }
 
 void Uc8253X3Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
-  if (!bw) return;
+  if (_directGrayPass || _directGrayOnPanel) {
+    _absoluteInput = false;
+    _directGrayPass = false;
+    _grayState = {};
+    // A B/W shadow cannot describe the physical gray page for a differential
+    // update.
+    _redRamSynced = false;
+    return;
+  }
+  _absoluteInput = false;
+  _directGrayPass = false;
+  if (!bw) {
+    _grayState.lsbValid = false;
+    _redRamSynced = false;
+    return;
+  }
   // Rebase both planes from the restored BW buffer (same data to DTM1 + DTM2).
   bus.sendPlaneFlipped(CMD_DTM2, bw, _h, _wb);
   bus.cmd(CMD_DATA_STOP);
@@ -470,6 +545,9 @@ void Uc8253X3Driver::grayscaleRevert(EpdBus& bus, const uint8_t* fb) {
 }
 
 void Uc8253X3Driver::requestResync(uint8_t settlePasses) {
+  _grayState = {};
+  _absoluteInput = false;
+  _directGrayPass = false;
   _forceFullSyncNext = true;
   _forcedConditionPassesNext = settlePasses;
 }
@@ -480,6 +558,9 @@ void Uc8253X3Driver::skipInitialResync() {
 }
 
 void Uc8253X3Driver::deepSleep(EpdBus& bus) {
+  _grayState = {};
+  _absoluteInput = false;
+  _directGrayPass = false;
   if (_isScreenOn) {
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" X3 power-down");

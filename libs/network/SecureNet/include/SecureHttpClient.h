@@ -37,10 +37,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <iterator>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,6 +53,9 @@ namespace freeink {
 class SecureHttpClient {
  public:
   using DataCallback = std::function<bool(const uint8_t* data, size_t len)>;
+  // Offset-based source: return exactly the requested bytes, or zero on failure.
+  // Retries restart at offset zero, so a file source can safely rewind.
+  using BodyReader = size_t (*)(void* context, size_t offset, uint8_t* data, size_t length);
   using AbortCallback = std::function<bool()>;
   // (bytes so far, total from Content-Length or 0 when unknown).
   // Return false to abort the transfer.
@@ -66,6 +70,9 @@ class SecureHttpClient {
   // Skip peer verification (SecureClient does likewise). Required today because
   // the wolfSSL transport has no CA bundle wired up; see setCACert().
   void setInsecure() { _insecure = true; }
+  // Bulk download: lend wolfSSL a full-record buffer once the request is sent
+  // (see SecureClient::reserveFullRecord()). Applies to https connections.
+  void setReserveFullRecord(bool on) { _reserveFullRecord = on; }
   // Verify against a single PEM root. Clears the insecure flag.
   void setCACert(const char* rootCA) {
     _rootCA = rootCA;
@@ -119,9 +126,19 @@ class SecureHttpClient {
   // Closes the kept-alive connection (if any). Call when done with a server;
   // the next request transparently reconnects.
   void end() { closeConnection(); }
+  // Opens (or keeps) the connection for the URL given to begin(). Optional:
+  // sendRequest() connects on demand. Connecting before addHeader() keeps large
+  // headers out of the heap while the TLS handshake needs its working set. A
+  // request that fails on a connection opened here is not sent again.
+  bool connect(const AbortCallback& shouldAbort = nullptr) { return ensureConnected(shouldAbort); }
 
   void addHeader(const std::string& name, const std::string& value) {
-    _headers.push_back(name + ": " + value + "\r\n");
+    // Sized once: chained operator+ grows the string by doubling, so a few-KB
+    // cookie would take twice its size from the block the TLS handshake needs.
+    std::string line;
+    line.reserve(name.size() + value.size() + 4);
+    line.append(name).append(": ").append(value).append("\r\n");
+    _headers.push_back(std::move(line));
   }
 
   int GET() { return sendRequest("GET", nullptr, 0); }
@@ -172,6 +189,11 @@ class SecureHttpClient {
       // Refuse to silently drop transport security: a https -> http redirect
       // stops here (the caller sees the 3xx) unless explicitly allowed.
       if (_scheme == "https" && scheme == "http" && !_allowRedirectDowngrade) return status;
+      // Credentials and caller headers were given for the original origin.
+      if (scheme != _scheme || host != _host || port != _port) {
+        clearBasicAuth();
+        _headers.clear();
+      }
       _scheme = scheme;
       _host = host;
       _path = path;
@@ -187,41 +209,51 @@ class SecureHttpClient {
     }
   }
 
+  // Streams a known-length request body without retaining it in RAM. Never
+  // follows redirects; callers must explicitly decide whether to replay credentials.
+  int sendRequestStream(const char* method, size_t length, BodyReader reader, void* context, const DataCallback& onData,
+                        const AbortCallback& shouldAbort = nullptr) {
+    if (!reader) {
+      resetResponse();
+      return -1;
+    }
+    return sendRequestOnce(method, nullptr, length, onData, shouldAbort, reader, context);
+  }
+
   // One request/response transaction against the URL state — never follows
   // redirects. When following is enabled and the response is a 3xx, its body
   // is drained but NOT delivered to onData (only the final response's body
-  // reaches the caller's sink).
+  // reaches the caller's sink). Streamed uploads always deliver their response.
   int sendRequestOnce(const char* method, const uint8_t* payload, size_t payloadLen, const DataCallback& onData,
-                      const AbortCallback& shouldAbort = nullptr) {
-    _status = 0;
-    _body.clear();
-    _responseHeaders.clear();
-    _contentLength = 0;
-    _haveContentLength = false;
-    _bodyComplete = false;
-    _callbackAborted = false;
-    _aborted = false;
+                      const AbortCallback& shouldAbort = nullptr, BodyReader reader = nullptr,
+                      void* context = nullptr) {
+    resetResponse();
 
     // One transparent retry: a keep-alive server may close the connection
     // between requests at any time, and the race surfaces as a write failure
     // or a missing status line on a socket that looked connected. That is a
     // property of the reused connection, not of the request, so it earns one
     // attempt on a fresh connection. A request that failed on a fresh
-    // connection is a real error and is not retried.
+    // connection is a real error and is not retried. A connection opened by
+    // connect() is fresh until a response has completed on it.
     for (int attempt = 0; attempt < 2; ++attempt) {
-      const bool reusing = connectionMatches();
       if (isAborted(shouldAbort)) return -1;
-      if (!ensureConnected()) return -1;
+      if (!ensureConnected(shouldAbort)) return -1;
+      // Read after ensureConnected(): if it had to reconnect, it cleared the flag.
+      const bool reusing = _connKeptAlive;
 
-      if (!writeRequest(method, payload, payloadLen)) {
+      if (!writeRequest(method, payload, payloadLen, reader, context, shouldAbort)) {
         closeConnection();
-        if (reusing && attempt == 0) continue;
+        if (reusing && attempt == 0 && !_aborted) continue;
         return -1;
       }
+      if (_reserveFullRecord && _connHttps) _secure.reserveFullRecord();
 
       const unsigned long headerDeadline = millis() + _timeoutMs;
       std::string line;
-      if (!readLine(*_conn, line, headerDeadline, shouldAbort)) {
+      size_t headerBytes = 0;
+      bool skipped = false;
+      if (!readHeaderLine(*_conn, line, headerDeadline, headerBytes, skipped, false, shouldAbort)) {
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
         return -1;
@@ -232,9 +264,17 @@ class SecureHttpClient {
       // Connection: keep-alive header (below) overrides that.
       bool keepAlive = line.compare(0, 9, "HTTP/1.0 ") != 0;
 
+      bool headersComplete = false;
+      size_t headerCount = 0;
       std::string transferEncoding;
-      while (readLine(*_conn, line, headerDeadline, shouldAbort)) {
-        if (line.empty()) break;  // end of headers
+      while (readHeaderLine(*_conn, line, headerDeadline, headerBytes, skipped, true, shouldAbort)) {
+        if (!skipped && line.empty()) {
+          headersComplete = true;
+          break;
+        }
+        // Count discarded and malformed lines too, not only stored headers.
+        if (++headerCount > MAX_HEADER_COUNT) break;
+        if (skipped) continue;
         const size_t colon = line.find(':');
         if (colon == std::string::npos) continue;
         std::string name = line.substr(0, colon);
@@ -253,11 +293,13 @@ class SecureHttpClient {
         } else if (name == "connection") {
           std::string v = value;
           std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
-          if (v.find("close") != std::string::npos) keepAlive = false;
-          else if (v.find("keep-alive") != std::string::npos) keepAlive = true;
+          if (v.find("close") != std::string::npos)
+            keepAlive = false;
+          else if (v.find("keep-alive") != std::string::npos)
+            keepAlive = true;
         }
       }
-      if (_aborted) {
+      if (_aborted || !headersComplete) {
         closeConnection();
         return -1;
       }
@@ -266,15 +308,18 @@ class SecureHttpClient {
       // never leave a reusable socket behind.
       // A 3xx body that is about to be followed is protocol plumbing, not
       // payload: drain it (keeping the connection reusable for the next hop)
-      // without touching the caller's sink.
-      const bool discardBody = _followRedirects > 0 && isRedirectStatus(_status);
+      // without touching the caller's sink. Streamed uploads never follow redirects.
+      const bool discardBody = !reader && _followRedirects > 0 && isRedirectStatus(_status);
       const DataCallback discard = [](const uint8_t*, size_t) { return true; };
       const DataCallback& bodySink = discardBody ? discard : onData;
       _downloaded = 0;
       _reportProgress = !discardBody && static_cast<bool>(_progress);
 
       bool reusableFraming = true;
-      if (transferEncoding.find("chunked") != std::string::npos) {
+      // These never carry a body, whatever their headers say (RFC 9112 §6.3).
+      if (_status == 204 || _status == 304 || strcmp(method, "HEAD") == 0) {
+        _bodyComplete = true;
+      } else if (transferEncoding.find("chunked") != std::string::npos) {
         _bodyComplete = readChunked(*_conn, bodySink, shouldAbort);
       } else if (transferEncoding.empty() || transferEncoding == "identity") {
         if (_haveContentLength) {
@@ -290,7 +335,11 @@ class SecureHttpClient {
       // Reuse only a provably clean connection. An aborted/truncated body
       // leaves undrained bytes on the socket, and the next request would parse
       // leftover body data as its status line.
-      if (!_reuse || !keepAlive || !_bodyComplete || !reusableFraming) closeConnection();
+      if (!_reuse || !keepAlive || !_bodyComplete || !reusableFraming) {
+        closeConnection();
+      } else {
+        _connKeptAlive = true;
+      }
       return _status;
     }
     return -1;
@@ -314,6 +363,44 @@ class SecureHttpClient {
     return found == _responseHeaders.end() ? "" : found->value;
   }
 
+  // Join a list-valued field (e.g. WWW-Authenticate) without copying unrelated
+  // headers. Pass a lowercased name; do not use for Set-Cookie.
+  std::string getCombinedHeader(const char* lowercaseName) const {
+    size_t bytes = 0;
+    size_t count = 0;
+    for (const auto& header : _responseHeaders) {
+      if (header.name == lowercaseName) {
+        bytes += header.value.size();
+        ++count;
+      }
+    }
+    std::string value;
+    if (count == 0) return value;
+    value.reserve(bytes + 2 * (count - 1));
+    bool first = true;
+    for (const auto& header : _responseHeaders) {
+      if (header.name != lowercaseName) continue;
+      if (!first) value += ", ";
+      value += header.value;
+      first = false;
+    }
+    return value;
+  }
+
+  // Borrow one unambiguous response header without copying the header collection
+  // or its values. Pass a lowercased name. Null means absent or duplicated;
+  // the pointer stays valid only until begin(), another request, or destruction.
+  const std::string* getUniqueHeader(const char* lowercaseName) const {
+    if (!lowercaseName) return nullptr;
+    const std::string* value = nullptr;
+    for (const auto& header : _responseHeaders) {
+      if (header.name != lowercaseName) continue;
+      if (value) return nullptr;
+      value = &header.value;
+    }
+    return value;
+  }
+
   // All response headers, in receive order, as (lowercased-name, value) pairs.
   // Order-preserving and duplicate-preserving so callers can see every
   // Set-Cookie (or other repeated header) rather than just the first.
@@ -326,7 +413,10 @@ class SecureHttpClient {
   }
 
   static bool resolveUrl(const std::string& baseUrl, const std::string& location, std::string& resolved) {
-    if (location.find("://") != std::string::npos) {
+    // Absolute only when "://" ends a real scheme prefix, not when it sits in
+    // a path or query ("/login?next=https://...").
+    const size_t schemeEnd = location.find("://");
+    if (schemeEnd != std::string::npos && schemeEnd > 0 && location.find_first_of("/?#") > schemeEnd) {
       resolved = location;
       return true;
     }
@@ -336,11 +426,17 @@ class SecureHttpClient {
     uint16_t port = 0;
     if (!parseUrl(baseUrl, scheme, host, path, port)) return false;
     const std::string authority = hostHeaderFor(scheme, host, port);
+    if (location.compare(0, 2, "//") == 0) {  // protocol-relative
+      resolved = scheme + ":" + location;
+      return true;
+    }
     if (!location.empty() && location[0] == '/') {
       resolved = scheme + "://" + authority + location;
       return true;
     }
     std::string parent = path;
+    const size_t query = parent.find('?');  // slashes in the query are not path segments
+    if (query != std::string::npos) parent.erase(query);
     const size_t slash = parent.rfind('/');
     parent = slash == std::string::npos ? "/" : parent.substr(0, slash + 1);
     resolved = scheme + "://" + authority + parent + location;
@@ -351,6 +447,17 @@ class SecureHttpClient {
   static bool tls13Available() { return SecureClient::tls13Available(); }
 
  private:
+  void resetResponse() {
+    _status = 0;
+    _body.clear();
+    _responseHeaders.clear();
+    _contentLength = 0;
+    _haveContentLength = false;
+    _bodyComplete = false;
+    _callbackAborted = false;
+    _aborted = false;
+  }
+
   struct Header {
     std::string name;
     std::string value;
@@ -370,14 +477,27 @@ class SecureHttpClient {
     std::transform(scheme.begin(), scheme.end(), scheme.begin(),
                    [](unsigned char c) { return static_cast<char>(tolower(c)); });
     const size_t hostStart = schemeEnd + 3;
-    const size_t pathStart = url.find('/', hostStart);
-    const std::string hostPort =
+    // The authority ends at the first of / ? # and any userinfo is dropped,
+    // exactly as fetchOrigin() does: the host dialed must be the host whose
+    // origin credentials were scoped to ("https://evil:443@trusted/" is trusted).
+    const size_t pathStart = url.find_first_of("/?#", hostStart);
+    std::string hostPort =
         pathStart == std::string::npos ? url.substr(hostStart) : url.substr(hostStart, pathStart - hostStart);
+    const size_t at = hostPort.rfind('@');
+    if (at != std::string::npos) hostPort.erase(0, at + 1);
     path = pathStart == std::string::npos ? "/" : url.substr(pathStart);
+    if (path[0] != '/') path.insert(path.begin(), '/');
+    const size_t fragment = path.find('#');
+    if (fragment != std::string::npos) path.erase(fragment);
     const size_t portSep = hostPort.rfind(':');
     if (portSep != std::string::npos) {
       host = hostPort.substr(0, portSep);
-      port = static_cast<uint16_t>(atoi(hostPort.substr(portSep + 1).c_str()));
+      const std::string digits = hostPort.substr(portSep + 1);
+      if (digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+      const long value = strtol(digits.c_str(), nullptr, 10);
+      if (value < 1 || value > 65535) return false;
+      port = static_cast<uint16_t>(value);
     } else {
       host = hostPort;
       port = scheme == "https" ? 443 : 80;
@@ -385,9 +505,7 @@ class SecureHttpClient {
     return !host.empty() && (scheme == "http" || scheme == "https");
   }
 
-  std::string hostHeader() const {
-    return hostHeaderFor(_scheme, _host, _port);
-  }
+  std::string hostHeader() const { return hostHeaderFor(_scheme, _host, _port); }
 
   static std::string hostHeaderFor(const std::string& scheme, const std::string& host, uint16_t port) {
     const uint16_t defaultPort = scheme == "https" ? 443 : 80;
@@ -404,7 +522,13 @@ class SecureHttpClient {
   }
 
   // Reuse the kept-alive connection when it matches, else (re)connect.
-  bool ensureConnected() {
+  //
+  // shouldAbort is handed to the TLS client so a cancel is honoured during
+  // DNS/TCP/handshake too. Without it the read loops are cancellable but the
+  // connect ahead of them is not, and a caller that shows a cancel affordance
+  // is promising something it cannot deliver for the longest part of a failing
+  // request.
+  bool ensureConnected(const AbortCallback& shouldAbort = nullptr) {
     if (connectionMatches()) return true;
     closeConnection();
     if (_scheme == "https") {
@@ -413,13 +537,18 @@ class SecureHttpClient {
       } else if (_rootCA) {
         _secure.setCACert(_rootCA);
       }
-      _secure.setTimeout(_timeoutMs / 1000);
-      if (!_secure.connect(_host.c_str(), _port)) return false;
+      _secure.setTimeout(_timeoutMs);
+      _secure.setAbortCallback(shouldAbort);
+      if (!_secure.connect(_host.c_str(), _port)) {
+        if (_secure.aborted()) _aborted = true;
+        return false;
+      }
       _conn = &_secure;
       _connHttps = true;
     } else {
-      _plain.setTimeout(_timeoutMs / 1000);
-      if (!_plain.connect(_host.c_str(), _port)) return false;
+      _plain.setTimeout(_timeoutMs);
+      _plain.setConnectionTimeout(_timeoutMs);
+      if (!hostResolves(_host.c_str()) || !_plain.connect(_host.c_str(), _port)) return false;
       _conn = &_plain;
       _connHttps = false;
     }
@@ -436,23 +565,42 @@ class SecureHttpClient {
     _connHost.clear();
     _connPort = 0;
     _connHttps = false;
+    _connKeptAlive = false;
   }
 
   // Request line + headers (+ body). Write results are checked: a stale
   // keep-alive socket often surfaces first as a failed write.
-  bool writeRequest(const char* method, const uint8_t* payload, size_t payloadLen) {
-    std::string req = std::string(method) + " " + _path + " HTTP/1.1\r\nHost: " + hostHeader() + "\r\n";
-    req += "User-Agent: " + _userAgent + "\r\n";
+  bool writeRequest(const char* method, const uint8_t* payload, size_t payloadLen, BodyReader reader, void* context,
+                    const AbortCallback& shouldAbort) {
+    // Reserved up front so a few-KB cookie isn't doubled by append growth.
+    size_t size = 256 + _path.size() + _host.size() + _userAgent.size() + 2 * (_authUser.size() + _authPass.size());
+    for (const std::string& h : _headers) size += h.size();
+    std::string req;
+    req.reserve(size);
+    req.append(method).append(" ").append(_path).append(" HTTP/1.1\r\nHost: ").append(hostHeader()).append("\r\n");
+    req.append("User-Agent: ").append(_userAgent).append("\r\n");
     req += _reuse ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     if (!_authUser.empty()) {
       const std::string creds = _authUser + ":" + _authPass;
       req += "Authorization: Basic " + std::string(base64::encode(creds.c_str()).c_str()) + "\r\n";
     }
     for (const std::string& h : _headers) req += h;
-    if (payload && payloadLen) req += "Content-Length: " + std::to_string(payloadLen) + "\r\n";
+    if ((payload && payloadLen) || reader) req += "Content-Length: " + std::to_string(payloadLen) + "\r\n";
     req += "\r\n";
     if (_conn->write(reinterpret_cast<const uint8_t*>(req.data()), req.size()) != req.size()) return false;
-    if (payload && payloadLen && _conn->write(payload, payloadLen) != payloadLen) return false;
+    // Request headers are no longer needed while the upload source is read.
+    std::string().swap(req);
+    if (reader) {
+      uint8_t chunk[256];  // fixed small transfer window, independent of file size
+      for (size_t offset = 0; offset < payloadLen;) {
+        const size_t count = std::min(sizeof(chunk), payloadLen - offset);
+        if (isAborted(shouldAbort) || reader(context, offset, chunk, count) != count ||
+            _conn->write(chunk, count) != count)
+          return false;
+        offset += count;
+      }
+    } else if (payload && payloadLen && _conn->write(payload, payloadLen) != payloadLen)
+      return false;
     return true;
   }
 
@@ -491,6 +639,45 @@ class SecureHttpClient {
           return true;
         }
         if (line.size() >= MAX_LINE) return false;
+        line += static_cast<char>(ch);
+      }
+      if (!c.connected() && c.available() == 0) return false;
+      delay(1);
+    }
+    return false;
+  }
+
+  // Only an exact, case-insensitive CSP field may overflow the buffered-line cap.
+  // Reuse the line allocation, then drain without retaining its contents.
+  // The shared wire budget includes status, CR/LF and discarded bytes, and
+  // the absolute deadline also applies when the transport is always readable.
+  bool readHeaderLine(Client& c, std::string& line, unsigned long deadline, size_t& headerBytes, bool& skipped,
+                      bool allowCsp, const AbortCallback& shouldAbort = nullptr) {
+    line.clear();
+    skipped = false;
+    static constexpr char CSP_PREFIX[] = "content-security-policy:";
+    while (static_cast<int32_t>(millis() - deadline) < 0) {
+      if (isAborted(shouldAbort)) return false;
+      while (c.available() > 0) {
+        if (static_cast<int32_t>(millis() - deadline) >= 0 || isAborted(shouldAbort)) return false;
+        if (headerBytes >= MAX_HEADER_BYTES) return false;
+        const int ch = c.read();
+        if (ch < 0) break;
+        ++headerBytes;
+        if (ch == '\n') {
+          if (!skipped && !line.empty() && line.back() == '\r') line.pop_back();
+          return true;
+        }
+        if (skipped) continue;
+        if (line.size() >= MAX_LINE) {
+          if (!allowCsp || !std::equal(CSP_PREFIX, CSP_PREFIX + sizeof(CSP_PREFIX) - 1, line.begin(),
+                                       [](unsigned char a, unsigned char b) { return a == tolower(b); })) {
+            return false;
+          }
+          skipped = true;
+          line.clear();
+          continue;
+        }
         line += static_cast<char>(ch);
       }
       if (!c.connected() && c.available() == 0) return false;
@@ -566,16 +753,20 @@ class SecureHttpClient {
   // connection mid-stream; 2 KB removed the stall. Stack-allocated in the
   // body readers, so kept modest.
   static constexpr size_t READ_CHUNK = 2048;
-  static constexpr size_t MAX_LINE = 4096;  // header / chunk-size line cap
+  static constexpr size_t MAX_LINE = 4096;          // buffered line cap, including CR but excluding LF
+  static constexpr size_t MAX_HEADER_BYTES = 8192;  // status + headers, including all wire delimiters
+  static constexpr size_t MAX_HEADER_COUNT = 64;
 
   // Kept-alive connection state. _conn points at _secure or _plain while a
   // connection is held open, and null otherwise.
   WiFiClient _plain;
+  bool _reserveFullRecord = false;
   SecureClient _secure;
   Client* _conn = nullptr;
   std::string _connHost;
   uint16_t _connPort = 0;
   bool _connHttps = false;
+  bool _connKeptAlive = false;  // a response completed on _conn and left it open
   bool _reuse = true;
 
   std::string _scheme;

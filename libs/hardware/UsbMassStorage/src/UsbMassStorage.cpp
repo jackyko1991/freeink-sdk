@@ -13,6 +13,9 @@
 
 #include "esp32-hal-tinyusb.h"
 
+extern "C" bool tud_suspended(void);
+extern "C" bool tud_disconnect(void);
+
 // TinyUSB MSC device callbacks, implemented here instead of through arduino's
 // USBMSC class (which this replaces; nothing else may link USBMSC). Compared
 // with USBMSC this:
@@ -38,7 +41,7 @@ constexpr uint32_t kWriteSlotSectors = 64;  // 32 KB per slot, two slots
 FsBlockDeviceInterface* volatile gDev = nullptr;
 volatile bool gMedia = false;
 uint32_t gBlockCount = 0;
-std::atomic<bool> gEjected{false};
+UsbMassStorage* volatile gOwner = nullptr;
 std::atomic<int> gBusy{0};
 SemaphoreHandle_t gCardMtx = nullptr;
 
@@ -299,7 +302,7 @@ bool tud_msc_start_stop_cb(uint8_t, uint8_t, bool start, bool load_eject) {
   if (!start && load_eject) {  // the computer's "Eject"
     syncCard();
     gMedia = false;
-    gEjected = true;
+    if (gOwner) gOwner->markEjected();
   }
   return true;
 }
@@ -309,10 +312,13 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buff
   if (lun != 0 || !gMedia || bufsize % kBlock) return -1;
   const int32_t r = doRead(lba + offset / kBlock, static_cast<uint8_t*>(buffer), bufsize / kBlock);
   gReads++;
-  if (r < 0)
+  if (r < 0) {
     gReadFails++;
-  else
+    if (gOwner) gOwner->markIoError();
+  } else {
     gReadKb += bufsize / 1024;
+    if (gOwner) gOwner->markAccessed();
+  }
   return r;
 }
 
@@ -321,7 +327,12 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* 
   if (lun != 0 || !gMedia || bufsize % kBlock) return -1;
   const int32_t r = doWrite(lba + offset / kBlock, buffer, bufsize / kBlock);
   gWrites++;
-  if (r > 0) gWriteKb += bufsize / 1024;
+  if (r > 0) {
+    gWriteKb += bufsize / 1024;
+    if (gOwner) gOwner->markAccessed();
+  } else if (gOwner) {
+    gOwner->markIoError();
+  }
   return r;
 }
 
@@ -355,7 +366,9 @@ bool UsbMassStorage::begin(FsBlockDeviceInterface* dev) {
   for (auto& r : gR) r.valid = false;
   gBlockCount = sectors;
   gDev = dev;
-  gEjected = false;
+  gOwner = this;
+  _state.store(UsbMassStorageState::WaitingForHost);
+  _hostSeen.store(false);
   gReads = 0;
   gWrites = 0;
   gReadFails = 0;
@@ -363,25 +376,86 @@ bool UsbMassStorage::begin(FsBlockDeviceInterface* dev) {
   gHits = 0;
   gReadKb = 0;
   gWriteKb = 0;
-  USB.begin();  // no-op when the core already started USB (CDC on boot)
+  if (!USB.begin()) {  // no-op when the core already started USB (CDC on boot)
+    gDev = nullptr;
+    gOwner = nullptr;
+    return false;
+  }
   gMedia = true;
   _active = true;
   return true;
 }
 
-void UsbMassStorage::end() {
-  if (!_active) return;
+bool UsbMassStorage::end() {
+  if (!_active) return true;
   gMedia = false;
+  tud_disconnect();
   syncCard();  // flush anything the host already handed us
   // Let a callback already running on the TinyUSB task finish (bounded).
   for (int i = 0; i < 200 && gBusy.load() > 0; ++i) delay(5);
-  syncCard();
+  drainWrites();
+  FsBlockDeviceInterface* dev = gDev;
+  bool ok = dev != nullptr && gWriteFails.load() == 0;
+  if (dev) {
+    xSemaphoreTake(gCardMtx, portMAX_DELAY);
+    ok = dev->syncDevice() && ok;
+    xSemaphoreGive(gCardMtx);
+  }
+  if (!ok) {
+    markIoError();
+    return false;  // keep the session: the caller must not reset the card
+  }
   gDev = nullptr;
+  gOwner = nullptr;
   _active = false;
+  _state.store(UsbMassStorageState::Idle);
+  _hostSeen.store(false);
+  return true;
 }
 
-bool UsbMassStorage::hostConnected() const { return _active && tud_mounted(); }
-bool UsbMassStorage::ejected() const { return _active && gEjected.load(); }
+UsbMassStorageState UsbMassStorage::state() const {
+  if (!_active) return UsbMassStorageState::Idle;
+  const auto current = _state.load();
+  if (current == UsbMassStorageState::Ejected) return current;
+  if (!tud_mounted()) {
+    return _hostSeen.load() ? UsbMassStorageState::Disconnected : UsbMassStorageState::WaitingForHost;
+  }
+  if (current == UsbMassStorageState::IoError) return current;
+  _hostSeen.store(true);
+  auto expected = UsbMassStorageState::WaitingForHost;
+  _state.compare_exchange_strong(expected, UsbMassStorageState::Connected);
+  return _state.load();
+}
+
+bool UsbMassStorage::hostConnected() const {
+  const auto current = state();
+  return current == UsbMassStorageState::Connected || current == UsbMassStorageState::Accessed;
+}
+
+bool UsbMassStorage::disconnectHost() const {
+  if (!_active) return false;
+  gMedia = false;
+  return tud_disconnect();
+}
+
+bool UsbMassStorage::hostSuspended() const { return _active && tud_mounted() && tud_suspended(); }
+
+void UsbMassStorage::markAccessed() const {
+  auto current = _state.load();
+  while (current != UsbMassStorageState::Ejected && current != UsbMassStorageState::IoError &&
+         current != UsbMassStorageState::Accessed) {
+    if (_state.compare_exchange_weak(current, UsbMassStorageState::Accessed)) return;
+  }
+}
+
+void UsbMassStorage::markEjected() const { _state.store(UsbMassStorageState::Ejected); }
+
+// Latches the error and stops further card I/O until end()/begin().
+void UsbMassStorage::markIoError() const {
+  gMedia = false;
+  _hostSeen.store(true);
+  _state.store(UsbMassStorageState::IoError);
+}
 uint32_t UsbMassStorage::writtenKb() { return gWriteKb.load(); }
 
 void UsbMassStorage::logStats(void (*out)(const char* line)) {
