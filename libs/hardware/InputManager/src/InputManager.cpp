@@ -840,6 +840,12 @@ void InputManager::beginGt911() {
     Wire.setTimeOut(10);
   }
 
+  // Release the INT latch left by prepareTouchForDeepSleep(); while held, the
+  // reset/address dance below cannot drive the pin.
+  if (t.irq >= 0)
+    gpio_hold_dis(static_cast<gpio_num_t>(t.irq));
+  touchAsleep = false;
+
   auto resetWithIntLevel = [&](const uint8_t level) {
     if (t.reset < 0 || t.irq < 0)
       return;
@@ -919,8 +925,49 @@ void InputManager::gt911ClearStatus() {
   Wire.endTransmission();
 }
 
+void InputManager::prepareTouchForDeepSleep() {
+  const auto &t = BoardConfig::ACTIVE.touch;
+  if (gt911Addr == 0 || t.irq < 0)
+    return;
+  if (!touchAsleep)
+    setTouchSleep(true);
+  if (touchAsleep)
+    gpio_hold_en(static_cast<gpio_num_t>(t.irq));
+}
+
+bool InputManager::setTouchSleep(const bool sleep) {
+  const auto &t = BoardConfig::ACTIVE.touch;
+  if (gt911Addr == 0 || t.irq < 0 || sleep == touchAsleep)
+    return false;
+  if (sleep) {
+    // GT911 sleep: INT held low by the host, then command 0x05 to 0x8040.
+    pinMode(t.irq, OUTPUT);
+    digitalWrite(t.irq, LOW);
+    delay(1);
+    Wire.beginTransmission(gt911Addr);
+    Wire.write(0x80);
+    Wire.write(0x40);
+    Wire.write(static_cast<uint8_t>(0x05));
+    const bool ok = Wire.endTransmission() == 0;
+    if (!ok) {
+      pinMode(t.irq, INPUT);
+      return false;
+    }
+    touchAsleep = true;
+    return true;
+  }
+  // Wake: drive INT high for a few ms, then release it back to the controller.
+  digitalWrite(t.irq, HIGH);
+  delay(5);
+  pinMode(t.irq, INPUT);
+  touchAsleep = false;
+  touchWakeSettleUntil = millis() + 60;
+  return true;
+}
+
 void InputManager::pollGt911(const unsigned long now) {
-  if (gt911Addr == 0) {
+  if (gt911Addr == 0 || touchAsleep ||
+      static_cast<long>(now - touchWakeSettleUntil) < 0) {
     return;
   }
   uint8_t status = 0;

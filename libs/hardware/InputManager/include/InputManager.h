@@ -156,6 +156,14 @@ public:
   //
   // When async polling is active the app must NOT call update()/wasPressed()
   // itself; the task owns the edge state. Drain with popPress() instead.
+  // GT911 low-power sleep (LilyGo). While asleep the controller does not scan,
+  // so touches are not detected; wake restores scanning (~60 ms settle).
+  bool setTouchSleep(bool sleep);
+  bool isTouchAsleep() const { return touchAsleep; }
+  // Before deep sleep: GT911 into sleep with INT latched low, so it stops
+  // scanning (~6 mA) for the whole sleep. Undone by begin() on wake.
+  void prepareTouchForDeepSleep();
+
   void beginAsync(uint8_t taskPriority = 2, uint32_t pollMs = 15,
                   uint8_t queueLen = 32);
 
@@ -245,6 +253,8 @@ private:
 
   bool touchDataEnabled = false; // I2C up, controller present
   uint8_t gt911Addr = 0;         // resolved GT911 address (0 until probed)
+  bool touchAsleep = false;      // GT911 in sleep mode (setTouchSleep)
+  unsigned long touchWakeSettleUntil = 0; // no polling until the GT911 is up
   unsigned long touchIrqPulseUntil =
       0;                         // synthesized-confirm window after a press
   unsigned long touchReadAt = 0; // next scheduled I2C poll
