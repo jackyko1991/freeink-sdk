@@ -370,6 +370,45 @@ void LgfxEpdDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, co
 #endif
 }
 
+bool LgfxEpdDriver::supportsGray8() const {
+#if FREEINK_DRIVER_LGFX_EPD
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool LgfxEpdDriver::displayGray8Region(EpdBus& bus, const uint8_t* fb, const uint8_t* gray, uint16_t x, uint16_t y,
+                                       uint16_t w, uint16_t h, Gray8Waveform waveform) {
+  (void)bus;
+#if FREEINK_DRIVER_LGFX_EPD
+  if (!g_canvas || !gray || w == 0 || h == 0 || x + w > g_w || y + h > g_h) return false;
+  auto* dst = static_cast<uint8_t*>(g_canvas->getBuffer());
+  if (!dst) return false;
+  fillCanvasBW(fb);
+  for (uint16_t row = 0; row < h; ++row) {
+    memcpy(dst + static_cast<uint32_t>(y + row) * g_w + x, gray + static_cast<uint32_t>(row) * w, w);
+  }
+  g_dev.waitDisplay();
+  g_dev.setEpdMode(waveform == Gray8Waveform::Quality ? lgfx::epd_mode::epd_quality : lgfx::epd_mode::epd_text);
+  g_dev.setClipRect(x, y, w, h);
+  g_canvas->pushSprite(0, 0);
+  g_dev.clearClipRect();
+  g_dev.waitDisplay();
+  g_dev.setEpdMode(lgfx::epd_mode::epd_fast);
+  return true;
+#else
+  (void)fb;
+  (void)gray;
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  (void)waveform;
+  return false;
+#endif
+}
+
 void LgfxEpdDriver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
   (void)bus;
 #if FREEINK_DRIVER_LGFX_EPD

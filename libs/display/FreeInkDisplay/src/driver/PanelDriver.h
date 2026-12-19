@@ -232,6 +232,16 @@ class PanelDriver {
     (void)bus;
     (void)bw;
   }
+  // Push raw 8-bit gray pixels (0 black .. 255 white, row-major, w*h, physical
+  // orientation) into a physical rectangle over the B/W frame `fb`, using the
+  // panel's multi-level waveform; returns once the refresh has finished,
+  // or false when the driver cannot.
+  virtual bool supportsGray8() const { return false; }
+  virtual bool displayGray8Region(EpdBus& bus, const uint8_t* fb, const uint8_t* gray, uint16_t x, uint16_t y,
+                                  uint16_t w, uint16_t h, Gray8Waveform waveform) {
+    (void)bus; (void)fb; (void)gray; (void)x; (void)y; (void)w; (void)h; (void)waveform;
+    return false;
+  }
 
   // --- optional, controller-specific hooks (no-op by default) ---
   virtual void requestResync(uint8_t settlePasses) { (void)settlePasses; }

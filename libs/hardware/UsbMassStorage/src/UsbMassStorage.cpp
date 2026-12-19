@@ -246,14 +246,18 @@ bool allocBuffers() {
   if (!gCardMtx) gCardMtx = xSemaphoreCreateMutex();
   if (!gWMtx) gWMtx = xSemaphoreCreateMutex();
   if (!gWSpace) gWSpace = xSemaphoreCreateCounting(8, 0);
+  // Internal RAM first; PSRAM when an open book has fragmented it. TinyUSB
+  // copies with the CPU, SPI cards are fed by the CPU and the IDF SDMMC
+  // driver bounces non-DMA buffers, so PSRAM is only slower.
+  const auto alloc = [](size_t bytes) {
+    void* p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!p) p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return static_cast<uint8_t*>(p);
+  };
   for (auto& r : gR)
-    if (!r.buf)
-      r.buf =
-          static_cast<uint8_t*>(heap_caps_malloc(kReadAheadSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!r.buf) r.buf = alloc(kReadAheadSectors * kBlock);
   for (auto& w : gW)
-    if (!w.buf)
-      w.buf =
-          static_cast<uint8_t*>(heap_caps_malloc(kWriteSlotSectors * kBlock, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!w.buf) w.buf = alloc(kWriteSlotSectors * kBlock);
   if (!gCardMtx || !gWMtx || !gWSpace || !gW[0].buf || !gW[1].buf) return false;
   if (!gPrefetchTask) xTaskCreatePinnedToCore(prefetchLoop, "msc_ra", 3072, nullptr, 5, &gPrefetchTask, 1);
   if (!gWriterTask) xTaskCreatePinnedToCore(writerLoop, "msc_wr", 3072, nullptr, 5, &gWriterTask, 1);

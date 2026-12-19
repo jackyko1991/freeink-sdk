@@ -6,7 +6,15 @@
 
 #define MALLOC_CAP_INTERNAL 1
 #define MALLOC_CAP_8BIT 2
-inline void* heap_caps_malloc(size_t size, unsigned) { return std::malloc(size); }
+#define MALLOC_CAP_SPIRAM 4
+// Tests set noInternalRam to make internal-RAM allocations fail.
+inline bool noInternalRam = false;
+inline unsigned spiramAllocs = 0;
+inline void* heap_caps_malloc(size_t size, unsigned caps) {
+  if ((caps & MALLOC_CAP_INTERNAL) && noInternalRam) return nullptr;
+  if (caps & MALLOC_CAP_SPIRAM) ++spiramAllocs;
+  return std::malloc(size);
+}
 
 #define CFG_TUD_ENDPOINT_SIZE 64
 #define TUD_MSC_DESC_LEN 23

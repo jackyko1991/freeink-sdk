@@ -11,6 +11,8 @@ namespace freeink {
 enum class GrayscaleMode : uint8_t { Overlay, Absolute, Direct };
 enum class GrayscaleEncoding : uint8_t { Unsupported, OverlayMasks, AbsolutePlanes };
 enum class GrayscaleBase : uint8_t { Separate, Combined };
+// Multi-level waveform for raw 8-bit gray pushes (displayGray8Region).
+enum class Gray8Waveform : uint8_t { Text, Quality };
 
 struct GrayscaleCapabilities {
   // Overlay masks: black/white=00 (distinguished by the B/W base), dark=11,

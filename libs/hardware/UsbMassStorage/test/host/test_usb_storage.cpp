@@ -86,6 +86,21 @@ bool hostEject() { return tud_msc_start_stop_cb(0, 0, false, true); }
 
 using State = freeink::UsbMassStorageState;
 
+// Runs first: the engine allocates its buffers once and keeps them.
+void buffersFallBackToPsram() {
+  noInternalRam = true;
+  freeink::UsbMassStorage storage;
+  Card card;
+  assert(storage.begin(&card));
+  assert(spiramAllocs == 4);  // two read-ahead and two write slots
+  assert(hostWrite(9, filled(0x3C)) == kBlock);
+  Sector back{};
+  assert(hostRead(9, back) == kBlock && back == filled(0x3C));
+  assert(hostSync() == 0 && card.at(9) == 0x3C);
+  assert(storage.end());
+  noInternalRam = false;
+}
+
 void startFails() {
   freeink::UsbMassStorage storage;
   Card card;
@@ -210,6 +225,7 @@ void hostStateFollowsBus() {
 }  // namespace
 
 int main() {
+  buffersFallBackToPsram();
   startFails();
   writeIsReadBackAndSynced();
   endFlushesPendingWrites();
@@ -218,8 +234,8 @@ int main() {
   failedSyncRefusesEjectThenRetries();
   readFailureLatchesError();
   hostStateFollowsBus();
-  std::cout << "PASS: write-behind read-back and flush, eject, latched write/sync/read errors, "
-               "flush retry, bus state\n";
+  std::cout << "PASS: PSRAM buffer fallback, write-behind read-back and flush, eject, latched "
+               "write/sync/read errors, flush retry, bus state\n";
   std::cout.flush();
   std::_Exit(0);  // the engine's worker threads run forever, as on the device
 }
